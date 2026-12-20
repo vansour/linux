@@ -22,6 +22,11 @@ impl FileSnapshot {
         })
     }
 
+    /// 从已落盘的清单重建（看门狗子进程用）。
+    pub fn from_parts(root: PathBuf, items: Vec<(PathBuf, bool)>) -> Self {
+        Self { root, items }
+    }
+
     /// 记录一组路径（无论当前是否存在都要记）。
     pub fn capture(&mut self, paths: &[&Path]) -> Result<()> {
         for (i, p) in paths.iter().enumerate() {
