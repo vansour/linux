@@ -5831,8 +5831,8 @@ register_module "networkd" "networkd" "menu_networkd" "启用 systemd-networkd"
 #   1. 让 resolved 接管 /etc/resolv.conf（改成指向它维护的 stub 的符号链接）
 #   2. 识别并卸载会抢 53 端口的本地解析器（dnsmasq / unbound / named /
 #      pdns-recursor / coredns / stubby / dnscrypt-proxy）
-#   3. 上游 DNS 默认固定为 Cloudflare + Google（明文），也可在启用时
-#      从前置列表里换一家；只走明文，不启用 DoT
+#   3. 上游 DNS 固定为 Cloudflare + Google（明文），不提供选择；
+#      只走明文，不启用 DoT
 #
 # 安全模型与 07-networkd 一致：快照 → 看门狗 → 验证 → 卸载 → 复验 → 确认。
 # 但 DNS 的失败模式不同：网络还在、解析没了，症状是「能 ping IP 不能开网页」，
@@ -5850,138 +5850,19 @@ RESOLVED_PROBE_NAME="${RESOLVED_PROBE_NAME:-example.com}"
 RESOLV_CONF="${RESOLV_CONF:-/etc/resolv.conf}"
 
 # ------------------------------------------------------------
-# 可选上游（明文，主 + 备用）
+# 上游 DNS：固定 Cloudflare + Google，只写明文
 #
-# 每一项各配一个同厂备用地址：只写一个 nameserver 等于单点故障，
-# 主地址挂了整体就不可用。默认用第 0 项（Cloudflare + Google）。
+# 每家配两个地址：只写一个 nameserver 等于单点故障，主地址挂了
+# 整体就不可用。
 #
 # 只保留明文 —— DoT 需要 853 端口与证书主机名校验，是另一套流程，
 # 本模块不提供。
 # ------------------------------------------------------------
-RESOLVED_DNS_NAMES=(
-    "Cloudflare + Google"
-    "Cloudflare"
-    "Google"
-    "DNSPod 腾讯"
-    "AliDNS 阿里"
+RESOLVED_DNS_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4)
+RESOLVED_DNS_V6=(
+    2606:4700:4700::1111 2606:4700:4700::1001
+    2001:4860:4860::8888 2001:4860:4860::8844
 )
-RESOLVED_DNS_V4_SETS=(
-    "1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4"
-    "1.1.1.1 1.0.0.1"
-    "8.8.8.8 8.8.4.4"
-    "119.29.29.29 119.28.28.28"
-    "223.5.5.5 223.6.6.6"
-)
-RESOLVED_DNS_V6_SETS=(
-    "2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844"
-    "2606:4700:4700::1111 2606:4700:4700::1001"
-    "2001:4860:4860::8888 2001:4860:4860::8844"
-    ""
-    ""
-)
-RESOLVED_DNS_NOTES=(
-    "境外 · 默认"
-    "境外 · 隐私优先"
-    "境外 · 老牌稳定"
-    "境内 · 腾讯"
-    "境内 · 阿里"
-)
-
-# 选定的上游下标。启用流程开头会让用户选，默认 0。
-RESOLVED_DNS_CHOICE=0
-
-# 会与 resolved 抢 53 端口的解析器。单元名 -> 各发行版的包名。
-RESOLVED_CONFLICT_UNITS=(dnsmasq unbound named pdns-recursor coredns stubby dnscrypt-proxy)
-RESOLVED_CONFLICT_PKGS_DEB=(
-    dnsmasq dnsmasq-base unbound unbound-anchor bind9 bind9-daemon
-    pdns-recursor stubby dnscrypt-proxy
-)
-RESOLVED_CONFLICT_PKGS_RHEL=(
-    dnsmasq unbound bind bind-utils pdns-recursor stubby dnscrypt-proxy
-)
-
-# 卸载预览里出现这些就整体中止 —— 它们与 DNS 无关，丢了会伤系统。
-RESOLVED_PURGE_FORBIDDEN=(systemd openssh-server linux-image grub initramfs-tools)
-
-# ============================================================
-# 探测
-# ============================================================
-_resolved_installed() {
-    _resolved_unit_installed systemd-resolved && have_cmd resolvectl
-}
-
-_resolved_unit_installed() {
-    local u="$1" d
-    for d in /etc/systemd/system /run/systemd/system \
-             /usr/lib/systemd/system /lib/systemd/system; do
-        [[ -f "$d/$u.service" ]] && return 0
-    done
-    return 1
-}
-
-# 只查服务状态，绝不调用 resolvectl / systemctl show-timesync 这类
-# 会经 D-Bus 激活服务的命令 —— 一个只读的状态行把用户手动停掉的服务
-# 拉起来，是最容易让人摸不着头脑的行为（实测 resolvectl status 必拉起）。
-_resolved_active() {
-    have_cmd systemctl || return 1
-    systemctl is-active --quiet systemd-resolved 2>/dev/null
-}
-
-_resolved_have_systemd() {
-    [[ -d /run/systemd/system ]] && have_cmd systemctl
-}
-
-# /etc/resolv.conf 现在是什么形态
-#   stub    → 指向 stub-resolv.conf（resolved 最推荐的模式）
-#   uplink  → 指向 resolv.conf（直连上游，不经过 53 桩）
-#   static  → 指向 /usr/lib/systemd/resolv.conf（只有桩地址，没有 search）
-#   other   → 普通的静态文件，或指向别处（被别的包管理）
-_resolved_resolv_mode() {
-    local r="${RESOLV_CONF:-/etc/resolv.conf}"
-    if [[ -L "$r" ]]; then
-        case "$(readlink -f "$r" 2>/dev/null)" in
-            */systemd/resolve/stub-resolv.conf) printf 'stub'; return ;;
-            */systemd/resolve/resolv.conf)      printf 'uplink'; return ;;
-            */systemd/resolv.conf)              printf 'static'; return ;;
-        esac
-        printf 'other'
-        return
-    fi
-    if [[ -f "$r" ]]; then
-        # 普通文件里如果只有 127.0.0.53，其实也是在走 stub，只是写法老
-        local ns
-        ns="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ { print $2 }' "$r" 2>/dev/null)"
-        if [[ "$ns" == "127.0.0.53" ]]; then
-            printf 'stub'
-        else
-            printf 'other'
-        fi
-        return
-    fi
-    printf 'missing'
-}
-
-_resolved_mode_label() {
-    case "$1" in
-        stub)    printf 'stub-resolv.conf（推荐，含 search 域）' ;;
-        uplink)  printf 'resolv.conf（直连上游，绕过本地桩）' ;;
-        static)  printf '/usr/lib/systemd/resolv.conf（仅桩地址）' ;;
-        other)   printf '普通文件（由其它程序管理）' ;;
-        missing) printf '不存在' ;;
-        *)       printf '%s' "$1" ;;
-    esac
-}
-
-# 53 端口上不是 resolved 自己的监听者。
-# 用 ss 而不是 netstat：前者是 iproute2 的一部分，几乎必然存在。
-_resolved_port53_holders() {
-    have_cmd ss || return 0
-    ss -Hlntup 'sport = :53' 2>/dev/null \
-        | grep -v 'systemd-resolve' \
-        | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^users:/) { print $i; break } }' \
-        | sed 's/users:(("//; s/".*//' \
-        | sort -u
-}
 
 # 本机是否真的有可用的 IPv4 / IPv6。
 # 判据是默认路由而不是「有没有地址」：只有 link-local 的 IPv6 地址
@@ -5996,18 +5877,12 @@ _resolved_has_ipv6() {
 
 # 要写入的 DNS 列表（空格分隔）。只含明文地址，不含 DoT 的 #主机名。
 _resolved_upstream_dns() {
-    local i="${RESOLVED_DNS_CHOICE:-0}" out=()
-    ((${#RESOLVED_DNS_V4_SETS[@]})) || return 0
-    ((i >= 0 && i < ${#RESOLVED_DNS_V4_SETS[@]})) || i=0
-
-    local -a v4 v6
-    read -ra v4 <<<"${RESOLVED_DNS_V4_SETS[i]}"
-    read -ra v6 <<<"${RESOLVED_DNS_V6_SETS[i]}"
-    _resolved_has_ipv4 && out+=("${v4[@]}")
-    _resolved_has_ipv6 && out+=("${v6[@]}")
+    local out=()
+    _resolved_has_ipv4 && out+=("${RESOLVED_DNS_V4[@]}")
+    _resolved_has_ipv6 && out+=("${RESOLVED_DNS_V6[@]}")
     # 两个协议栈都没有默认路由时退回 IPv4 那组：配置总得写点东西，
     # 而且这种机器本来就上不了网，写什么都不会更糟。
-    ((${#out[@]})) || out=("${v4[@]}")
+    ((${#out[@]})) || out=("${RESOLVED_DNS_V4[@]}")
     printf '%s\n' "${out[@]}"
 }
 
@@ -6519,15 +6394,6 @@ resolved_enable() {
 
     module_begin "启用 systemd-resolved"
 
-    # ---- 选上游（明文）----
-    local items=() i
-    for ((i = 0; i < ${#RESOLVED_DNS_NAMES[@]}; i++)); do
-        items+=("${RESOLVED_DNS_NAMES[i]}|${RESOLVED_DNS_NOTES[i]}")
-    done
-    ui_menu "选择上游 DNS（明文）" items "← 放弃启用"
-    ((UI_CHOICE < 0)) && return 0
-    RESOLVED_DNS_CHOICE=$UI_CHOICE
-
     # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启解析服务
     if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] \
        && [[ ! -e "$RESOLVED_CONF_FILE" ]] && _resolved_probe_system; then
@@ -6597,7 +6463,7 @@ resolved_enable() {
     ui_kv "服务" "$(_resolved_active && echo 运行中 || echo 未运行)"
     ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
     ui_kv "IPv4 / IPv6" "$(_resolved_has_ipv4 && echo 有 || echo 无) / $(_resolved_has_ipv6 && echo 有 || echo 无)"
-    ui_kv "服务商" "${RESOLVED_DNS_NAMES[RESOLVED_DNS_CHOICE]}"
+    ui_kv "服务商" "Cloudflare + Google（固定）"
 
     ui_section "将写入的上游 DNS（明文）"
     local d
@@ -6840,7 +6706,7 @@ resolved_enable() {
 menu_resolved() {
     local items=(
         "状态查看|服务 / resolv.conf 模式 / 上游 DNS / 冲突解析器"
-        "启用 systemd-resolved|选择上游并接管 DNS 解析，带自动回滚"
+        "启用 systemd-resolved|接管 DNS 解析，固定 Cloudflare + Google"
     )
     local fns=(resolved_status resolved_enable)
     run_submenu "systemd-resolved" items fns
