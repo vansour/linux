@@ -1043,7 +1043,7 @@ register_module "system" "系统信息" "menu_system" "查看系统状态"
 #  ↓↓↓ 内联自 modules/02-update.sh
 # ════════════════════════════════════════════════════════════
 # ============================================================
-# 模块: 系统更新
+# 模块: 系统镜像
 # id: update
 # ============================================================
 
@@ -1053,16 +1053,19 @@ register_module "system" "系统信息" "menu_system" "查看系统状态"
 # ------------------------------------------------------------
 MIRROR_NAMES=(
     "Debian 官方源"
+    "CDN（AWS）"
     "中科大 USTC"
     "清华 TUNA"
 )
 MIRROR_DEB=(
     "http://deb.debian.org/debian"
+    "http://cdn-aws.deb.debian.org/debian"
     "http://mirrors.ustc.edu.cn/debian"
     "http://mirrors.tuna.tsinghua.edu.cn/debian"
 )
 MIRROR_SEC=(
     "http://deb.debian.org/debian-security"
+    "http://cdn-aws.deb.debian.org/debian-security"
     "http://mirrors.ustc.edu.cn/debian-security"
     "http://mirrors.tuna.tsinghua.edu.cn/debian-security"
 )
@@ -1230,7 +1233,7 @@ _validate_sources() {
 deb_mirror_switch() {
     # 只支持 Debian 本体：Ubuntu 等衍生版包结构不同，套用会炸
     if [[ "${DISTRO_ID:-}" != "debian" ]]; then
-        module_begin "更换镜像源"
+        module_begin "系统镜像"
         log_err "此功能仅支持 Debian，当前系统是 $DISTRO_NAME。"
         log_info "衍生版（Ubuntu 等）的仓库结构与 Debian 不同，套用会破坏 apt。"
         module_end
@@ -1242,7 +1245,7 @@ deb_mirror_switch() {
     local codename
     codename="$(_debian_codename)"
     if [[ -z "$codename" ]]; then
-        module_begin "更换镜像源"
+        module_begin "系统镜像"
         log_err "无法确定系统代号（codename），已中止。"
         log_info "可手动确认 /etc/os-release 里的 VERSION_CODENAME。"
         module_end
@@ -1255,7 +1258,7 @@ deb_mirror_switch() {
         items+=("${MIRROR_NAMES[i]}|${MIRROR_DEB[i]}")
     done
 
-    module_begin "更换镜像源"
+    module_begin "系统镜像"
     ui_kv "系统" "$DISTRO_NAME $DISTRO_VERSION"
     ui_kv "代号" "$codename"
     ui_kv "目标文件" "$DEBIAN_SOURCES_FILE"
@@ -1362,448 +1365,936 @@ menu_update() {
         "更换镜像源"
     )
     local fns=(deb_mirror_switch)
-    run_submenu "系统更新" items fns
+    run_submenu "系统镜像" items fns
 }
 
-register_module "update" "系统更新" "menu_update" "Debian 镜像源切换"
+register_module "update" "系统镜像" "menu_update" "Debian 镜像源切换"
 
 
 # ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/03-tools.sh
+#  ↓↓↓ 内联自 modules/03-networkd.sh
 # ════════════════════════════════════════════════════════════
 # ============================================================
-# 模块: 常用工具
-# id: tools
+# 模块: systemd-networkd
+# id: networkd
 #
-# 一律使用各软件厂商的官方源，不走发行版自带仓库、不走第三方镜像。
-# 厂商提供官方一键脚本的用脚本，没有的走官方 apt 源手动配置：
-#   Docker     → get.docker.com 官方脚本
-#   Speedtest  → packagecloud 官方脚本（Ookla 指定的方式）
-#   gh         → cli.github.com 官方源
-#   nginx 主线 → nginx.org 官方源
+# 把系统从其它网络管理器（NetworkManager / ifupdown / dhcpcd /
+# connman / wicked / netctl）迁移到 systemd-networkd。
+#
+# 安全性分三层：
+#   1. 迁移前从「当前运行状态」生成等价配置（地址、网关、路由、DNS、
+#      MTU、DHCP 与否），已由 networkd 管理的链路原样保留，不重写。
+#   2. 先启动 networkd 并验证连通，再去动冲突服务与软件包 ——
+#      顺序颠倒的话，中间会有一个完全没有网络管理器的空窗。
+#   3. 全程挂看门狗：限时内没确认网络正常，自动回滚到原管理器。
+#      即使 SSH 直接断掉、连键盘都够不着，也能自愈。
 # ============================================================
 
-APT_KEYRINGS_DIR="${APT_KEYRINGS_DIR:-/etc/apt/keyrings}"
-APT_SOURCES_DIR="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
-# nginx.org 官方文档用的是这个路径（不是 /etc/apt/keyrings）
-NGINX_KEYRING="${NGINX_KEYRING:-/usr/share/keyrings/nginx-archive-keyring.gpg}"
+NETD_NETWORK_DIR="${NETD_NETWORK_DIR:-/etc/systemd/network}"
+NETD_STATE_DIR="${NETD_STATE_DIR:-/run/vansour-netd}"
+NETD_WATCHDOG_UNIT="${NETD_WATCHDOG_UNIT:-vansour-netd-rollback}"
+NETD_WATCHDOG_DELAY="${NETD_WATCHDOG_DELAY:-120}" # 未确认则多久后回滚（秒）
+
+# 冲突管理器：单元名 -> 软件包（Debian / RHEL 各一份）
+NETD_CONFLICT_UNITS=(NetworkManager networking dhcpcd connman wicked netctl)
+NETD_CONFLICT_PKGS_DEB=(network-manager ifupdown dhcpcd dhcpcd5 dhcpcd-base connman wicked wicked-service netctl)
+NETD_CONFLICT_PKGS_RHEL=(NetworkManager dhcp-client connman wicked netctl)
+
+# 这些包一旦被卸载会直接把机器搞坏（比如 systemd 本身提供 networkd），
+# 卸载预览里出现任何一个就整体中止。
+NETD_PURGE_FORBIDDEN=(systemd openssh-server linux-image grub initramfs-tools e2fsprogs)
+
+# ============================================================
+# 探测
+# ============================================================
+_netd_have_networkd() {
+    have_cmd networkctl && [[ -x /usr/lib/systemd/systemd-networkd ]]
+}
+
+_netd_active() {
+    have_cmd systemctl && systemctl is-active --quiet systemd-networkd 2>/dev/null
+}
+
+# 物理网卡（有 device 链接的那些）。lo、docker0、veth、br-* 都没有，
+# 天然被排除 —— 它们的地址不该由本模块固化进配置文件。
+_netd_phys_links() {
+    local d dev
+    for d in /sys/class/net/*; do
+        [[ -e "$d" ]] || continue
+        dev="$(basename "$d")"
+        [[ "$dev" == "lo" ]] && continue
+        [[ -e "$d/device" ]] || continue
+        printf '%s\n' "$dev"
+    done
+}
+
+_netd_is_wireless() {
+    local d="/sys/class/net/$1"
+    [[ -d "$d/wireless" || -d "$d/phy80211" ]]
+}
+
+_netd_mtu() {
+    local m
+    m="$(cat "/sys/class/net/$1/mtu" 2>/dev/null)"
+    [[ "$m" =~ ^[0-9]+$ ]] && printf '%s' "$m"
+}
+
+_netd_addrs4() {
+    ip -o -4 addr show dev "$1" scope global 2>/dev/null | awk '{ print $4 }'
+}
+
+_netd_addrs6() {
+    ip -o -6 addr show dev "$1" scope global 2>/dev/null | awk '{ print $4 }'
+}
+
+# 默认网关。ip -o 输出形如
+#   default via 1.2.3.4 dev eth0 proto static
+_netd_gateways() {
+    local fam="$1" dev="$2"
+    ip -o -"$fam" route show default dev "$dev" 2>/dev/null \
+        | awk '{ for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1) }' \
+        | awk '!seen[$0]++'
+}
+
+# 除默认路由和地址自动生成的 on-link 路由之外的静态路由。
+# 只收带 via 的：没有网关的那些是内核按地址生成的，写进配置反而会重复。
+_netd_extra_routes() {
+    local fam="$1" dev="$2"
+    ip -o -"$fam" route show dev "$dev" proto static 2>/dev/null \
+        | grep -v '^default ' \
+        | grep ' via ' \
+        | sed 's/[[:space:]]*$//'
+}
 
 # ------------------------------------------------------------
-# 通用辅助
+# 判断某条链路当前是 DHCP 还是静态
+#
+# 依次看：路由协议标记（最直接）、networkd/NM/dhclient 的租约、
+# 各管理器自己的配置。全都没有就按静态处理 —— 静态会原样复刻当前
+# 地址，即使它本来是 DHCP 租来的，迁移后也不会换 IP。
 # ------------------------------------------------------------
-_tool_installed() {
-    dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
-}
+_netd_dhcp_mode() {
+    local dev="$1" idx f
 
-_tool_version() {
-    dpkg-query -W -f='${Version}' "$1" 2>/dev/null
-}
-
-# 下载并安装 apt 签名密钥
-#   $1 = URL
-#   $2 = 目标路径
-#   $3 = 传 "armor" 表示下载的是 ASCII 装甲公钥，需要 gpg --dearmor
-#
-# apt 的 signed-by 只认二进制 keyring，ASCII 装甲必须转换，
-# 否则会报 "does not contain a valid OpenPGP public key"。
-_apt_key_install() {
-    local url="$1" dest="$2" armor="${3:-}"
-    local tmp
-
-    tmp="$(mktemp)"
-    log_info "下载密钥: $url"
-    if ! curl -fsSL --max-time 60 "$url" -o "$tmp"; then
-        log_err "密钥下载失败"
-        rm -f "$tmp"
-        return 1
-    fi
-    if [[ ! -s "$tmp" ]]; then
-        log_err "密钥内容为空"
-        rm -f "$tmp"
-        return 1
-    fi
-
-    mkdir -p "$(dirname "$dest")" || { rm -f "$tmp"; return 1; }
-
-    if [[ "$armor" == "armor" ]]; then
-        if ! gpg --dearmor <"$tmp" >"$dest" 2>/dev/null; then
-            log_err "密钥格式转换失败，可能不是有效的 ASCII PGP 公钥"
-            rm -f "$tmp" "$dest"
-            return 1
-        fi
-    else
-        install -m 0644 "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
-    fi
-    chmod 0644 "$dest" 2>/dev/null
-
-    rm -f "$tmp"
-    log_ok "密钥已安装: $dest"
-    return 0
-}
-
-# 写入 apt 源文件
-_apt_repo_install() {
-    local file="$1" line="$2"
-    mkdir -p "$(dirname "$file")" || return 1
-    if ! printf '%s\n' "$line" >"$file"; then
-        log_err "写入源文件失败: $file"
-        return 1
-    fi
-    log_ok "源已添加: $file"
-    return 0
-}
-
-# 按脚本自己声明的 shebang 选解释器。
-#
-# 不能一律用 sh：Debian 的 /bin/sh 是 dash，而厂商脚本基本都是 bash 脚本
-# （packagecloud 的脚本第 60 行是 [[ ( -z "$os" ) && ( -z "$dist" ) ]]，
-# dash 直接报 "Syntax error: word unexpected"）。厂商给出的安装命令也都是
-# curl ... | sudo bash，跟着 shebang 走才和它们一致。
-#
-# 认不出 shebang、或解释器不在时退回 sh。
-_script_interpreter() {
-    local file="$1" line rest interp parts
-
-    IFS= read -r line <"$file" 2>/dev/null || true
-    [[ "$line" == '#!'* ]] || { printf 'sh'; return; }
-
-    rest="${line#\#!}"
-    rest="${rest#"${rest%%[![:space:]]*}"}"     # 去掉 #! 之后的前导空白
-    read -ra parts <<<"$rest"
-    interp="${parts[0]:-}"
-
-    # #!/usr/bin/env bash → 取 env 后面的那个命令名
-    if [[ "${interp##*/}" == "env" && ${#parts[@]} -gt 1 ]]; then
-        interp="${parts[1]}"
-    fi
-
-    if [[ "$interp" == /* ]]; then
-        [[ -x "$interp" ]] && { printf '%s' "$interp"; return; }
-    elif [[ -n "$interp" ]] && have_cmd "$interp"; then
-        printf '%s' "$interp"
+    # 1) 路由里带 proto dhcp，说明地址是 DHCP 分配的
+    if ip -o -4 route show dev "$dev" 2>/dev/null | grep -q ' proto dhcp' \
+       || ip -o -6 route show dev "$dev" 2>/dev/null | grep -q ' proto dhcp'; then
+        printf 'dhcp'
         return
     fi
 
-    printf 'sh'
+    # 2) networkd 自己的租约
+    idx="$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)"
+    if [[ -n "$idx" ]] && grep -qs '^ADDRESS=' "/run/systemd/netif/leases/$idx"; then
+        printf 'dhcp'
+        return
+    fi
+
+    # 3) NetworkManager keyfile：看 [ipv4] 段的 method=
+    for f in /etc/NetworkManager/system-connections/*.nmconnection; do
+        [[ -f "$f" ]] || continue
+        grep -qE "^interface-name=$dev$" "$f" 2>/dev/null || continue
+        if awk '/^\[ipv4\]/ { s = 1; next } /^\[/ { s = 0 } s && /^method=auto/ { f = 1 } END { exit !f }' "$f"; then
+            printf 'dhcp'
+            return
+        fi
+    done
+
+    # 4) ifupdown：iface eth0 inet dhcp
+    if [[ -r /etc/network/interfaces ]]; then
+        if awk -v d="$dev" '$1 == "iface" && $2 == d && $4 == "dhcp" { f = 1 } END { exit !f }' \
+             /etc/network/interfaces; then
+            printf 'dhcp'
+            return
+        fi
+    fi
+
+    # 5) dhclient 租约
+    if grep -qs "interface \"$dev\"" /var/lib/dhcp/dhclient*.leases /var/lib/dhcp/dhclient.leases 2>/dev/null; then
+        printf 'dhcp'
+        return
+    fi
+
+    printf 'static'
 }
 
-# 下载并执行厂商提供的官方安装脚本。
-# 先落盘再执行，而不是 curl | sh —— 这样能检查下载是否成功、
-# 内容是否为空，执行失败也能拿到真实退出码。
-_run_official_script() {
-    local url="$1"
-    local tmp rc=0 interp
+# 该链路是否已由 networkd 接管（有生效的 Network File）。
+_netd_managed_file() {
+    _netd_active || return 1
+    networkctl status "$1" --no-pager 2>/dev/null \
+        | awk -F': ' '/Network File:/ { print $2; exit }'
+}
 
-    tmp="$(mktemp)"
-    log_info "下载官方脚本: $url"
-    if ! curl -fsSL --max-time 120 "$url" -o "$tmp"; then
-        log_err "脚本下载失败"
-        rm -f "$tmp"
+# ------------------------------------------------------------
+# 渲染 .network。只写与当前状态等价的配置。
+#   $1 链路名  $2 模式(static|dhcp)  $3 v4 地址  $4 v6 地址
+#   $5 网关  $6 DNS  $7 额外路由  $8 MTU
+# ------------------------------------------------------------
+_netd_render() {
+    local dev="$1" mode="$2" v4="$3" v6="$4" gws="$5" routes="$6" mtu="$7"
+    local a g r m d accept_ra=0
+
+    printf '# 由 Linux 一键配置脚本生成（启用 systemd-networkd）\n'
+    printf '# 迁移前状态：%s\n\n' "$([[ "$mode" == dhcp ]] && echo 'DHCP' || echo '静态地址')"
+    printf '[Match]\nName=%s\n\n' "$dev"
+    printf '[Network]\n'
+
+    if [[ "$mode" == "dhcp" ]]; then
+        printf 'DHCP=ipv4\n'
+        # 不采用 DHCP 服务器下发的 DNS：它是链路级设置，会盖掉
+        # systemd-resolved 模块写的全局上游。DNS 统一归那个模块管。
+        printf 'UseDNS=no\n'
+        # 原本有全局 IPv6 地址就保留 RA，否则不主动引入 IPv6。
+        # RA 下发的 DNS 同样是链路级设置，一并关掉，理由同 UseDNS=no。
+        if [[ -n "${v6// /}" ]]; then
+            printf 'IPv6AcceptRA=yes\n'
+            accept_ra=1
+        else
+            printf 'IPv6AcceptRA=no\n'
+        fi
+    else
+        for a in $v4 $v6; do
+            printf 'Address=%s\n' "$a"
+        done
+        for g in $gws; do
+            printf 'Gateway=%s\n' "$g"
+        done
+        # 不写 DNS=：.network 里的 DNS 是链路级设置，优先级高于
+        # resolved.conf.d 里的全局设置。写了它，后跑的 systemd-resolved
+        # 模块就覆盖不掉这里的上游，两台模块都能决定 DNS、且以本文件为准。
+        # DNS 统一归 systemd-resolved 模块管。
+        printf 'DHCP=no\n'
+        # 静态就是静态：关掉 RA，免得路由器再塞进来一个当前不存在的地址
+        printf 'IPv6AcceptRA=no\n'
+    fi
+
+    # systemd 257 起才有；更老的版本会忽略并在日志里告警，
+    # 但那条告警本身无害。它保证 networkd 启动时不清理现有地址，
+    # 即使生成的配置漏了什么，连接也不会当场断掉。
+    printf 'KeepConfiguration=yes\n'
+
+    if [[ -n "$mtu" && "$mtu" != "1500" ]]; then
+        printf '\n[Link]\nMTUBytes=%s\n' "$mtu"
+    fi
+
+    if [[ -n "${routes// /}" ]]; then
+        printf '\n# 原有静态路由\n'
+        local -a f
+        local i dest gw
+        while IFS= read -r r; do
+            [[ -n "$r" ]] || continue
+            # 形如：1.2.3.0/24 via 10.0.0.1 proto static
+            read -ra f <<<"$r"
+            ((${#f[@]} >= 3)) || continue
+            dest="${f[0]}"
+            gw=''
+            for (( i=1; i<${#f[@]}; i++ )); do
+                [[ "${f[i]}" == "via" ]] && { gw="${f[i + 1]:-}"; break; }
+            done
+            [[ -n "$dest" && -n "$gw" ]] || continue
+            printf '\n[Route]\nDestination=%s\nGateway=%s\n' "$dest" "$gw"
+        done <<<"$routes"
+    fi
+
+    # 段必须放在最后：KeepConfiguration= 属于 [Network]，写在段后会被
+    # 归到新段里，静默失效。
+    if ((accept_ra)); then
+        printf '\n[IPv6AcceptRA]\nUseDNS=no\n'
+    fi
+}
+
+# ============================================================
+# 冲突探测
+# ============================================================
+# 当前存在的、会与 networkd 抢网卡的单元。用 FragmentPath 判断「装没装」，
+# 不能用 is-enabled —— 没启用的管理器照样会在被依赖时拉起。
+_netd_conflict_units() {
+    local u p
+    for u in "${NETD_CONFLICT_UNITS[@]}"; do
+        p="$(systemctl show -p FragmentPath "$u.service" 2>/dev/null | cut -d= -f2-)"
+        [[ -n "$p" ]] && printf '%s\n' "$u"
+    done
+}
+
+# 冲突单元对应的软件包（按本机包管理器能认的名字）。
+_netd_conflict_pkgs() {
+    local list_name="NETD_CONFLICT_PKGS_DEB"
+    case "$DISTRO_FAMILY" in
+        debian) list_name="NETD_CONFLICT_PKGS_DEB" ;;
+        rhel)   list_name="NETD_CONFLICT_PKGS_RHEL" ;;
+        *)      printf ''; return 0 ;;
+    esac
+    local -n _pkgs="$list_name"
+    local p
+    for p in "${_pkgs[@]}"; do
+        _netd_pkg_installed "$p" && printf '%s\n' "$p"
+    done
+}
+
+_netd_pkg_installed() {
+    case "$DISTRO_FAMILY" in
+        debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed' ;;
+        rhel)   rpm -q "$1" >/dev/null 2>&1 ;;
+        *)      return 1 ;;
+    esac
+}
+
+# 卸载模拟：把连带会被删掉的包列出来，供预览与安全闸使用。
+_netd_remove_simulate() {
+    (($#)) || return 0
+    case "$DISTRO_FAMILY" in
+        debian)
+            # REMOVED 段的内容可能折成多行；遇到统计行或空行即结束。
+            # 每行按词拆开逐个输出，调用方不用再管换行与对齐。
+            DEBIAN_FRONTEND=noninteractive apt-get remove -s -- "$@" 2>/dev/null \
+                | awk '
+                    /^The following packages will be REMOVED:/ { s = 1; next }
+                    !s { next }
+                    /^[0-9]+ upgraded/ || /^$/ { exit }
+                    {
+                        for (i = 1; i <= NF; i++) print $i
+                    }
+                '
+            ;;
+        rhel)
+            # dnf 的模拟输出格式不稳定，交给上层只显示目标包
+            printf '%s\n' "$@"
+            ;;
+        *)  printf '%s\n' "$@" ;;
+    esac
+}
+
+# 卸载预览里出现关键包就拒绝执行。比「先卸了再说」安全得多。
+_netd_purge_guard() {
+    local removal="$1" line bad tok
+    # 按包名逐个精确比对，不做子串匹配 —— "systemd" 会误伤
+    # systemd-timesyncd / systemd-resolved 这类本该允许的包。
+    # 前缀匹配只认「包名」或「包名:架构」「包名-版本」这几种形式。
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        for tok in $line; do
+            tok="${tok%%:*}"
+            for bad in "${NETD_PURGE_FORBIDDEN[@]}"; do
+                if [[ "$tok" == "$bad" || "$tok" == "$bad"-* ]]; then
+                    printf '%s' "$tok"
+                    return 1
+                fi
+            done
+        done
+    done <<<"$removal"
+    return 0
+}
+
+# ============================================================
+# 现场快照 / 回滚
+#
+# 快照落盘（$NETD_STATE_DIR）而不是只存内存：看门狗是独立进程，
+# 它要能自己读到现场并回滚，不能依赖本进程还活着。
+# ============================================================
+_netd_snapshot() {
+    local dir="$NETD_STATE_DIR"
+    rm -rf "$dir"
+    mkdir -p "$dir/network" "$dir/units" || return 1
+
+    # 1) networkd 配置目录整体复制（含我们稍后要生成的文件）
+    cp -a "$NETD_NETWORK_DIR/." "$dir/network/" 2>/dev/null || true
+
+    # 2) 冲突单元的启用状态：enabled / disabled / masked
+    local u state
+    : >"$dir/units/state"
+    for u in "${NETD_CONFLICT_UNITS[@]}"; do
+        state="$(systemctl is-enabled "$u.service" 2>/dev/null || true)"
+        printf '%s %s\n' "$u" "${state:-disabled}" >>"$dir/units/state"
+    done
+
+    # 3) 软件包清单（回滚时据此重装）
+    local pkg
+    : >"$dir/packages"
+    while IFS= read -r pkg; do
+        [[ -n "$pkg" ]] || continue
+        case "$DISTRO_FAMILY" in
+            debian) dpkg-query -W -f='${Package}=${Version}\n' "$pkg" 2>/dev/null ;;
+            rhel)   rpm -q --qf '%{NAME}=%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null ;;
+        esac
+    done < <(_netd_snapshot_pkgs)
+
+    # 4) networkd 原本是否在跑。_netd_active 用的是 --quiet，本身无输出，
+    # 但还是显式判断一次更直白，免得哪天它开始打印别的东西把标记弄脏。
+    if _netd_active; then
+        printf '1\n' >"$dir/networkd_was_active"
+    else
+        printf '0\n' >"$dir/networkd_was_active"
+    fi
+    return 0
+}
+
+# 快照要记的包 = 冲突包 + 它们依赖的、可能被连带卸载的包。
+# 直接把模拟卸载结果一并记下来，回滚时按原版本装回去。
+_netd_snapshot_pkgs() {
+    local pkgs=() p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && pkgs+=("$p")
+    done < <(_netd_conflict_pkgs)
+    ((${#pkgs[@]})) || return 0
+
+    printf '%s\n' "${pkgs[@]}"
+    _netd_remove_simulate "${pkgs[@]}" \
+        | sed 's/[*[:space:]]//g' \
+        | grep -v '^$' \
+        | grep -vxF -f <(printf '%s\n' "${pkgs[@]}")
+}
+
+# 回滚：还原本地配置、恢复单元启用状态、重装被卸载的包、重启原管理器。
+# 每一步都尽力而为，任何一步失败都继续往下走 —— 半途放弃更糟。
+_netd_rollback() {
+    local dir="$NETD_STATE_DIR" u state
+
+    if [[ ! -d "$dir" ]]; then
+        log_warn "找不到现场快照 $dir，无法自动回滚。"
         return 1
     fi
-    if [[ ! -s "$tmp" ]]; then
-        log_err "脚本内容为空"
-        rm -f "$tmp"
-        return 1
-    fi
-    if ! head -c 64 "$tmp" | grep -qE '^#!|^#'; then
-        log_err "下载的内容不像 shell 脚本，已中止"
-        rm -f "$tmp"
-        return 1
+
+    log_info "正在回滚到迁移前的状态..."
+
+    # 1) 配置目录还原：只清内容，不重建目录本身 —— 目录的属主与权限
+    # 可能被管理员改过，rm -rf 再 mkdir 会把它们重置成 0755 root。
+    mkdir -p "$NETD_NETWORK_DIR"
+    find "$NETD_NETWORK_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+    cp -a "$dir/network/." "$NETD_NETWORK_DIR/" 2>/dev/null || true
+
+    # 2) 重装软件包（在恢复单元状态之前，否则 start 会找不到单元）
+    local specs=() names=() spec
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        specs+=("$spec")
+        names+=("${spec%%=*}")
+    done <"$dir/packages" 2>/dev/null
+    if ((${#specs[@]})); then
+        log_info "重新安装 ${#specs[@]} 个软件包..."
+        case "$DISTRO_FAMILY" in
+            debian)
+                # 每个 spec 必须各占一个参数（pkg=版本 形式）。拼成一个字符串
+                # 会被 apt 当成一个不存在的包名。
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
+                    -- "${specs[@]}" >/dev/null 2>&1 \
+                    || log_warn "重装软件包失败，请手动执行: apt-get install ${names[*]}"
+                ;;
+            rhel)
+                dnf install -y -- "${names[@]}" >/dev/null 2>&1 \
+                    || log_warn "重装软件包失败，请手动执行: dnf install ${names[*]}"
+                ;;
+        esac
     fi
 
-    interp="$(_script_interpreter "$tmp")"
-    log_info "执行中（解释器 ${interp##*/}，输出可能较长）..."
-    "$interp" "$tmp" || rc=$?
-    rm -f "$tmp"
+    # 3) 恢复单元启用状态。not-found 表示原本就没装这个单元，
+    # 既不能 enable 也不必 disable —— 在还没有该单元时操作会污染
+    # /etc/systemd/system 下的软链，直接跳过。
+    while read -r u state; do
+        [[ -n "$u" ]] || continue
+        [[ "$state" == "not-found" ]] && continue
+        systemctl unmask "$u.service" >/dev/null 2>&1 || true
+        case "$state" in
+            enabled)  systemctl enable "$u.service" >/dev/null 2>&1 || true ;;
+            masked)   systemctl mask "$u.service" >/dev/null 2>&1 || true ;;
+            *)        systemctl disable "$u.service" >/dev/null 2>&1 || true ;;
+        esac
+    done <"$dir/units/state" 2>/dev/null
 
-    if (( rc != 0 )); then
-        log_err "官方脚本以退出码 $rc 结束"
-        return 1
+    # 4) 该起来的管理器重新起来
+    if [[ -f "$dir/networkd_was_active" ]] && [[ "$(cat "$dir/networkd_was_active")" == "0" ]]; then
+        systemctl disable --now systemd-networkd >/dev/null 2>&1 || true
+        systemctl disable --now systemd-networkd.socket >/dev/null 2>&1 || true
+    fi
+    # 每个单元的状态要逐行重新读，不能复用上一轮循环留下的 $state
+    local us rest
+    while IFS=' ' read -r us rest; do
+        [[ -n "$us" ]] || continue
+        [[ "$rest" == "enabled" ]] || continue
+        systemctl start "$us.service" >/dev/null 2>&1 || true
+    done <"$dir/units/state" 2>/dev/null
+
+    _netd_apply_resolv_hint
+    rm -rf "$dir"
+    log_ok "回滚完成。"
+    return 0
+}
+
+# 回滚后如果原管理器是 NetworkManager，resolv.conf 可能还指向 resolved stub。
+# 这里只提示，不擅自改 —— 空手改 DNS 链路本身就是断网风险。
+_netd_apply_resolv_hint() {
+    local resolv="${RESOLV_CONF:-/etc/resolv.conf}"
+    if _netd_active && [[ -L "$resolv" ]] \
+       && [[ "$(readlink -f "$resolv" 2>/dev/null)" == */systemd/resolve/* ]]; then
+        log_info "resolv.conf 当前指向 systemd-resolved 的 stub（未改动）。"
     fi
     return 0
 }
 
 # ============================================================
-# Docker —— 官方一键脚本
+# 看门狗
+#
+# 独立 systemd 单元，$NETD_WATCHDOG_DELAY 秒后检查确认标记；
+# 标记不存在就调回滚脚本。这样即使 SSH 断了、用户没法确认，
+# 也会自动恢复网络。
 # ============================================================
-tools_docker() {
-    require_root
+_netd_watchdog_arm() {
+    local script="$NETD_STATE_DIR/rollback.sh"
+    mkdir -p "$NETD_STATE_DIR" || return 1
 
-    module_begin "安装 Docker"
-    ui_kv "安装方式" "官方一键脚本"
-    ui_kv "脚本地址" "https://get.docker.com"
-    if _tool_installed docker-ce; then
-        ui_kv "当前版本" "$(_tool_version docker-ce)"
-    else
-        ui_kv "当前版本" "未安装"
-    fi
-
-    ui_section "说明"
-    printf '  %s该脚本会添加 Docker 官方源并安装：%s\n' "$C_DIM" "$C_RESET"
-    printf '  %sdocker-ce / containerd.io / buildx / compose 插件%s\n' "$C_DIM" "$C_RESET"
-    printf '\n'
-    log_warn "Docker 官方脚本自述「not recommended for production environments」，"
-    log_warn "生产环境更推荐手动配置官方源后安装。此处按你的要求使用一键脚本。"
-
-    printf '\n'
-    if ! confirm "确认安装?" n; then
-        log_info "已取消。"
-        module_end
-        return 0
-    fi
-
-    if _tool_installed docker-ce; then
-        if ! confirm "已装版本 $(_tool_version docker-ce)，继续会执行升级。继续?" n; then
-            log_info "已取消。"
-            module_end
-            return 0
-        fi
-    fi
-
-    if ! _run_official_script "https://get.docker.com"; then
-        log_err "Docker 安装失败。"
-        log_info "可手动执行查看详情: curl -fsSL https://get.docker.com | sh"
-        module_end
-        return 1
-    fi
-
-    # 脚本在部分情况下只加源不装包，这里补一刀
-    if ! _tool_installed docker-ce; then
-        log_info "脚本未完成安装，尝试从官方源安装 ..."
-        pkg_refresh || true
-        pkg_install docker-ce docker-ce-cli containerd.io || true
-    fi
-
-    ui_section "验证"
-    if have_cmd docker; then
-        log_ok "已安装: $(docker --version 2>/dev/null)"
-        if have_cmd systemctl && systemctl is-active --quiet docker 2>/dev/null; then
-            log_ok "docker 服务运行中"
-        else
-            log_warn "docker 服务未运行，可执行: systemctl enable --now docker"
-        fi
-    else
-        log_err "安装后未找到 docker 命令，请检查上面的输出。"
-        module_end
-        return 1
-    fi
-
-    module_end
-}
-
-# ============================================================
-# GitHub CLI (gh) —— 官方源
-# ============================================================
-tools_gh() {
-    require_root
-
-    local keyring="$APT_KEYRINGS_DIR/githubcli-archive-keyring.gpg"
-    local list="$APT_SOURCES_DIR/github-cli.list"
-    local arch
-    arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-
-    module_begin "安装 GitHub CLI"
-    ui_kv "安装方式" "官方 apt 源"
-    ui_kv "仓库" "https://cli.github.com/packages"
-    ui_kv "密钥" "$keyring"
-    if _tool_installed gh; then
-        ui_kv "当前版本" "$(_tool_version gh)"
-    else
-        ui_kv "当前版本" "未安装"
-    fi
-
-    printf '\n'
-    if _tool_installed gh && ! confirm "gh 已安装，继续会升级。继续?" n; then
-        log_info "已取消。"
-        module_end
-        return 0
-    fi
-    if ! _tool_installed gh && ! confirm "确认安装?" n; then
-        log_info "已取消。"
-        module_end
-        return 0
-    fi
-
-    _apt_key_install "https://cli.github.com/packages/githubcli-archive-keyring.gpg" "$keyring" \
-        || { module_end; return 1; }
-    # 这个 key 是二进制格式，不需要 dearmor
-    _apt_repo_install "$list" \
-        "deb [arch=$arch signed-by=$keyring] https://cli.github.com/packages stable main" \
-        || { module_end; return 1; }
-
-    pkg_refresh || true
-    if ! pkg_install gh; then
-        log_err "gh 安装失败。"
-        module_end
-        return 1
-    fi
-
-    ui_section "验证"
-    if have_cmd gh; then
-        log_ok "已安装: $(gh --version 2>/dev/null | head -1)"
-    else
-        log_err "安装后未找到 gh 命令。"
-        module_end
-        return 1
-    fi
-
-    module_end
-}
-
-# ============================================================
-# nginx 主线版 —— nginx.org 官方源
-# ============================================================
-tools_nginx() {
-    require_root
-
-    local keyring="$NGINX_KEYRING"
-    local list="$APT_SOURCES_DIR/nginx.list"
-    local codename="${DISTRO_CODENAME:-}"
-
-    if [[ -z "$codename" ]] && have_cmd lsb_release; then
-        codename="$(lsb_release -sc 2>/dev/null)"
-    fi
-    if [[ -z "$codename" ]]; then
-        module_begin "安装 nginx 主线版"
-        log_err "无法确定系统代号，已中止。"
-        module_end
-        return 1
-    fi
-
-    module_begin "安装 nginx 主线版"
-    ui_kv "安装方式" "nginx.org 官方源"
-    ui_kv "仓库" "http://nginx.org/packages/mainline/debian"
-    ui_kv "系统代号" "$codename"
-    ui_kv "密钥" "$keyring"
-
-    if _tool_installed nginx; then
-        ui_kv "当前版本" "$(_tool_version nginx)"
-    else
-        ui_kv "当前版本" "未安装"
-    fi
-
-    # nginx.org 的包名也叫 nginx，会顶掉发行版自带的那个，
-    # 两者配置文件布局不同，直接覆盖容易留下不一致的配置。
-    if _tool_installed nginx && ! _tool_version nginx | grep -q '~'; then
+    # 回滚脚本自带现场，不依赖当前进程的变量
+    cat >"$script" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
+LOG_FILE=/var/log/linux-toolkit.log
+EOF
+    # 把回滚所需函数与快照路径带进去。
+    # have_cmd 在 core.sh 里，必须一起带上 —— 少它的结果是
+    # 回滚脚本跑到 _netd_active 就报 command not found。
+    {
+        declare -f have_cmd log_info log_warn log_ok log_err log_debug \
+                    _netd_active _netd_rollback _netd_apply_resolv_hint \
+                    _ts _log_write _log_rotate
+        # 脚本带 set -u，任何被引用但没定义的变量都会让它当场退出 ——
+        # 回滚脚本崩掉等于保护彻底失效，所以这里逐个给出确定的值。
+        printf 'NETD_STATE_DIR=%q\n' "$NETD_STATE_DIR"
+        printf 'NETD_NETWORK_DIR=%q\n' "$NETD_NETWORK_DIR"
+        printf 'RESOLV_CONF=%q\n' "${RESOLV_CONF:-/etc/resolv.conf}"
+        printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
+        printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
+            "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
+        printf 'LOG_LEVEL=%q LOG_MAX_BYTES=%q LOG_FILE=%q\n' \
+            "${LOG_LEVEL:-info}" "${LOG_MAX_BYTES:-1048576}" "${LOG_FILE:-/var/log/linux-toolkit.log}"
         printf '\n'
-        log_warn "检测到已安装的可能是发行版自带的 nginx（版本 $(_tool_version nginx)）。"
-        log_warn "nginx.org 的包会替换它，且配置目录布局不同。"
-        log_info "更稳妥的做法是先备份并卸载: apt-get purge nginx nginx-common"
-    fi
+        printf 'if [[ -e %q ]]; then\n' "$NETD_STATE_DIR/confirmed"
+        printf '  echo "已确认网络正常，跳过回滚"\n'
+        printf 'else\n'
+        printf '  echo "未在时限内确认，开始自动回滚"\n'
+        printf '  _netd_rollback\n'
+        printf 'fi\n'
+        printf 'rm -rf %q\n' "$NETD_STATE_DIR"
+    } >>"$script"
+    chmod +x "$script" || return 1
 
-    printf '\n'
-    if ! confirm "确认安装?" n; then
-        log_info "已取消。"
-        module_end
-        return 0
-    fi
-
-    # nginx.org 发布的是 ASCII 装甲公钥，必须 dearmor
-    _apt_key_install "https://nginx.org/keys/nginx_signing.key" "$keyring" armor \
-        || { module_end; return 1; }
-    _apt_repo_install "$list" \
-        "deb [signed-by=$keyring] http://nginx.org/packages/mainline/debian $codename nginx" \
-        || { module_end; return 1; }
-
-    pkg_refresh || true
-    if ! pkg_install nginx; then
-        log_err "nginx 安装失败。"
-        module_end
+    have_cmd systemctl || return 1
+    # --on-active 会建一个 .timer + 到点才启动的 .service；
+    # 两者都可能残留，先清一遍再建，避免 "unit already exists"。
+    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    # --on-active 用的是 monotonic 计时器，不受系统时间调整影响
+    systemd-run --unit="$NETD_WATCHDOG_UNIT" --on-active="$NETD_WATCHDOG_DELAY" \
+        --description="networkd 迁移看门狗（超时自动回滚）" \
+        /bin/bash "$script" >/dev/null 2>&1 || {
+        log_warn "无法启动看门狗（systemd-run 失败）。"
+        log_warn "请注意：接下来若断线，将无法自动恢复。"
         return 1
-    fi
+    }
+    log_ok "看门狗已启动：${NETD_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
+    return 0
+}
 
-    ui_section "验证"
-    if have_cmd nginx; then
-        log_ok "已安装: $(nginx -v 2>&1)"
-        local ver
-        ver="$(_tool_version nginx)"
-        if [[ "$ver" == *"~"* ]]; then
-            log_ok "来源确认: nginx.org 官方源（版本号含 ~${codename}）"
+_netd_watchdog_confirm() {
+    mkdir -p "$NETD_STATE_DIR" && : >"$NETD_STATE_DIR/confirmed" || return 1
+    # 先写标记再停 timer：万一这两步之间到点了，脚本读到标记也会跳过回滚
+    systemctl stop "$NETD_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$NETD_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    return 0
+}
+
+_netd_watchdog_cleanup() {
+    systemctl stop "$NETD_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$NETD_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    rm -rf "$NETD_STATE_DIR"
+    return 0
+}
+
+# ============================================================
+# 验证：地址、网关、连通性
+# ============================================================
+# 导出「迁移前应该有的样子」，供切换后逐项比对。
+_netd_expect_export() {
+    local dir="$NETD_STATE_DIR"
+    : >"$dir/expect"
+    local dev v4 v6 gw4 gw6
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        v4="$(_netd_addrs4 "$dev" | tr '\n' ' ')"
+        v6="$(_netd_addrs6 "$dev" | tr '\n' ' ')"
+        gw4="$(_netd_gateways 4 "$dev" | tr '\n' ' ')"
+        gw6="$(_netd_gateways 6 "$dev" | tr '\n' ' ')"
+        printf '%s|%s|%s|%s|%s\n' "$dev" "${v4% }" "${v6% }" "${gw4% }" "${gw6% }" >>"$dir/expect"
+    done < <(_netd_phys_links)
+    return 0
+}
+
+# 比对当前状态与期望值。输出第一处不一致；全部一致返回 0。
+_netd_verify() {
+    local dir="$NETD_STATE_DIR" dev e4 e6 eg4 eg6
+    local a
+
+    _netd_active || { printf 'systemd-networkd 没有在运行'; return 1; }
+
+    while IFS='|' read -r dev e4 e6 eg4 eg6; do
+        [[ -n "$dev" ]] || continue
+        # 地址必须一个不少
+        for a in $e4 $e6; do
+            ip -o addr show dev "$dev" 2>/dev/null | grep -qF " $a " \
+                || { printf '%s 上缺少地址 %s' "$dev" "$a"; return 1; }
+        done
+        # 网关必须还在（v4 与 v6 分别查，混查会把 v6 网关漏掉）
+        for a in $eg4; do
+            _netd_gateways 4 "$dev" | grep -qxF -- "$a" \
+                || { printf '%s 上缺少 IPv4 默认网关 %s' "$dev" "$a"; return 1; }
+        done
+        for a in $eg6; do
+            _netd_gateways 6 "$dev" | grep -qxF -- "$a" \
+                || { printf '%s 上缺少 IPv6 默认网关 %s' "$dev" "$a"; return 1; }
+        done
+    done <"$dir/expect" 2>/dev/null
+
+    # 连通性：有默认路由就说明至少能发包，再确认能解析域名
+    if ip route show default 2>/dev/null | grep -q .; then
+        getent hosts "${NETD_PROBE_NAME:-example.com}" >/dev/null 2>&1 \
+            || { printf '默认路由在，但域名解析失败'; return 1; }
+    fi
+    return 0
+}
+
+# ============================================================
+# 主流程
+# ============================================================
+
+# 扫描现场，结果放进 NETD_PLAN_* 这几个数组（供预览与执行共用）
+_netd_plan() {
+    NETD_PLAN_DEVS=()
+    NETD_PLAN_MODES=()
+    NETD_PLAN_FILES=()
+
+    local dev
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        NETD_PLAN_DEVS+=("$dev")
+        NETD_PLAN_MODES+=("$(_netd_dhcp_mode "$dev")")
+        NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/99-vansour-networkd-$dev.network")
+    done < <(_netd_phys_links)
+    return 0
+}
+
+netd_status() {
+    local dev
+
+    ui_section "服务"
+    if _netd_have_networkd; then
+        if _netd_active; then
+            ui_kv "systemd-networkd" "运行中"
         else
-            log_warn "版本号 $ver 不像 nginx.org 的包，请确认来源。"
+            ui_kv "systemd-networkd" "已安装，未运行"
         fi
     else
-        log_err "安装后未找到 nginx 命令。"
-        module_end
-        return 1
+        ui_kv "systemd-networkd" "不可用（systemd 未提供 networkctl）"
+    fi
+
+    ui_section "链路"
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        local mode file
+        mode="$(_netd_dhcp_mode "$dev")"
+        file="$(_netd_managed_file "$dev")"
+        printf '  %s%s%s  %s  %s\n' "$C_BCYAN" "$(_pad_right "$dev" 14)" "$C_RESET" \
+            "$([[ "$mode" == dhcp ]] && echo 'DHCP  ' || echo '静态  ')" \
+            "${file:-（无 .network，未被 networkd 接管）}"
+    done < <(_netd_phys_links)
+
+    ui_section "冲突"
+    local found=0 u
+    while IFS= read -r u; do
+        [[ -n "$u" ]] || continue
+        found=1
+        printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$u"
+    done < <(_netd_conflict_units)
+    (( found )) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+
+    local pkg=()
+    while IFS= read -r u; do
+        [[ -n "$u" ]] && pkg+=("$u")
+    done < <(_netd_conflict_pkgs)
+    if ((${#pkg[@]})); then
+        printf '  %s可卸载的包: %s%s\n' "$C_DIM" "${pkg[*]}" "$C_RESET"
     fi
 
     module_end
 }
 
-# ============================================================
-# Speedtest CLI —— Ookla 官方源
-# ============================================================
-tools_speedtest() {
+netd_enable() {
     require_root
 
-    local script_url="https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh"
-
-    module_begin "安装 Speedtest CLI"
-    ui_kv "安装方式" "官方源（packagecloud 脚本）"
-    ui_kv "脚本地址" "$script_url"
-    if _tool_installed speedtest; then
-        ui_kv "当前版本" "$(_tool_version speedtest)"
-    else
-        ui_kv "当前版本" "未安装"
+    if ! _netd_have_networkd; then
+        module_begin "启用 systemd-networkd"
+        log_err "本机没有 systemd-networkd（networkctl 不存在）。"
+        log_info "Debian 上它在 systemd 包里，可用 systemctl status systemd-networkd 确认。"
+        module_end
+        return 1
     fi
 
-    ui_section "说明"
-    printf '  %s该脚本仅添加 Ookla 官方源并安装签名密钥，%s\n' "$C_DIM" "$C_RESET"
-    printf '  %s之后从这里安装 speedtest 包。%s\n' "$C_DIM" "$C_RESET"
+    module_begin "启用 systemd-networkd"
+    _netd_plan
+
+    if ((${#NETD_PLAN_DEVS[@]} == 0)); then
+        log_err "没有检测到物理网卡，已中止。"
+        module_end
+        return 1
+    fi
+
+    # ---- 冲突服务与软件包 ----
+    local units=() pkgs=() u
+    while IFS= read -r u; do [[ -n "$u" ]] && units+=("$u"); done < <(_netd_conflict_units)
+    while IFS= read -r u; do [[ -n "$u" ]] && pkgs+=("$u"); done < <(_netd_conflict_pkgs)
+
+    local removal=''
+    if ((${#pkgs[@]})); then
+        removal="$(_netd_remove_simulate "${pkgs[@]}")"
+        local bad
+        if ! bad="$(_netd_purge_guard "$removal")"; then
+            module_begin "启用 systemd-networkd"
+            log_err "卸载预览里包含关键包「$bad」，已中止，未做任何修改。"
+            log_info "这会连带破坏系统。请手动处理冲突服务后再试。"
+            printf '%s\n' "$removal" | sed 's/^/    /'
+            module_end
+            return 1
+        fi
+    fi
+
+    # ---- 预览 ----
+    module_begin "启用 systemd-networkd · 确认"
+    ui_section "将删除的配置（全新部署）"
+    local f found_victim=0
+    shopt -s nullglob
+    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
+        found_victim=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_victim)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+
+    ui_section "将生成的配置"
+    local i dev mode
+    for i in "${!NETD_PLAN_DEVS[@]}"; do
+        dev="${NETD_PLAN_DEVS[i]}"
+        mode="${NETD_PLAN_MODES[i]}"
+        printf '  %s+%s %s（%s）\n' "$C_GREEN" "$C_RESET" "${NETD_PLAN_FILES[i]}" \
+            "$([[ "$mode" == dhcp ]] && echo DHCP || echo 静态，复刻当前地址)"
+    done
+
+    ui_section "将停止并卸载的冲突服务"
+    if ((${#units[@]} == 0)) && ((${#pkgs[@]} == 0)); then
+        printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+    else
+        for u in "${units[@]}"; do
+            printf '  %s-%s %s.service\n' "$C_RED" "$C_RESET" "$u"
+        done
+        if ((${#pkgs[@]})); then
+            printf '\n'
+            ui_section "将卸载的软件包（含连带依赖）"
+            printf '%s\n' "$removal" | sed 's/^/  /'
+        fi
+    fi
+
+    ui_section "执行顺序"
+    printf '  1. 生成 .network 配置并验证语法\n'
+    printf '  2. 启动 systemd-networkd，确认地址 / 网关 / 解析都还在\n'
+    printf '  3. 验证通过后才停止并卸载冲突服务\n'
+    printf '  4. 挂 %s 秒看门狗，等你确认\n' "$NETD_WATCHDOG_DELAY"
 
     printf '\n'
-    if _tool_installed speedtest \
-       && ! confirm "speedtest 已安装，继续会重新添加官方源并升级。继续?" n; then
-        log_info "已取消。"
-        module_end
-        return 0
-    fi
-    if ! _tool_installed speedtest && ! confirm "确认安装?" n; then
-        log_info "已取消。"
+    log_warn "本操作会卸载上列软件包，卸载后无法用 apt 一条命令还原（看门狗会自动重装）。"
+    if ! confirm "确认启用 systemd-networkd?" n; then
+        log_info "已取消，未做任何修改。"
         module_end
         return 0
     fi
 
-    if ! _run_official_script "$script_url"; then
-        log_err "添加官方源失败。"
+    # ---- 快照 ----
+    module_begin "启用 systemd-networkd · 执行"
+    if ! _netd_snapshot; then
+        log_err "无法保存现场快照，为安全起见不做任何修改。"
+        module_end
+        return 1
+    fi
+    _netd_expect_export
+    log_ok "现场已保存到 $NETD_STATE_DIR"
+
+    # 看门狗必须在这里挂：从写第一个配置文件开始就有断网风险，
+    # 如果等到卸载完再挂，卸载那一步断线就再也没人救场了。
+    _netd_watchdog_arm || {
+        log_err "无法启动自动回滚看门狗，为避免失联不做任何修改。"
+        _netd_watchdog_cleanup
+        module_end
+        return 1
+    }
+
+    # ---- 1. 清空原有配置，按当前状态重新生成 ----
+    # 全新部署语义：目录里的 .network / .netdev 全部删掉再写。
+    # 保留别人的配置文件是没有意义的 —— 它们与新生成的抢同一条链路，
+    # 谁生效取决于文件名排序，而排序不是用户能一眼看出来的东西。
+    ui_section "清空并生成配置"
+    local f
+    shopt -s nullglob
+    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
+        if rm -f "$f"; then
+            log_ok "已删除 $f"
+        else
+            log_err "删除 $f 失败，正在回滚..."
+            _netd_rollback
+            module_end
+            return 1
+        fi
+    done
+    shopt -u nullglob
+
+    local file
+    for i in "${!NETD_PLAN_DEVS[@]}"; do
+        dev="${NETD_PLAN_DEVS[i]}"
+        file="${NETD_PLAN_FILES[i]}"
+        mkdir -p "$NETD_NETWORK_DIR"
+        if ! _netd_write_file "$dev" "${NETD_PLAN_MODES[i]}" "$file"; then
+            log_err "写入 $file 失败，正在回滚..."
+            _netd_rollback
+            module_end
+            return 1
+        fi
+        log_ok "已生成 $file"
+    done
+
+    # ---- 2. 启动 networkd 并验证 ----
+    ui_section "启动并验证"
+    systemctl enable systemd-networkd.socket >/dev/null 2>&1 || true
+    if ! systemctl enable --now systemd-networkd >/dev/null 2>&1; then
+        log_err "启动 systemd-networkd 失败，正在回滚..."
+        _netd_rollback
         module_end
         return 1
     fi
 
-    pkg_refresh || true
-    if ! pkg_install speedtest; then
-        log_err "speedtest 安装失败。"
-        log_info "注意：包名是 speedtest（Ookla 官方），不是 Debian 的 speedtest-cli。"
+    # 给它时间接管链路
+    local why='' ok=0 n
+    for ((n = 0; n < 30; n++)); do
+        if why="$(_netd_verify)"; then ok=1; break; fi
+        sleep 1
+    done
+
+    if ((!ok)); then
+        log_err "验证未通过（$why），正在回滚..."
+        _netd_rollback
         module_end
         return 1
     fi
+    log_ok "networkd 已接管，地址与网关均与迁移前一致。"
 
-    ui_section "验证"
-    if have_cmd speedtest; then
-        log_ok "已安装: $(speedtest --version 2>/dev/null | head -1)"
+    # ---- 3. 停止并卸载冲突服务 ----
+    ui_section "移除冲突服务"
+    local failed=0
+    for u in "${units[@]}"; do
+        if systemctl stop "$u.service" >/dev/null 2>&1; then
+            log_ok "已停止 $u"
+        else
+            log_warn "停止 $u 失败（可能本来就没在跑）"
+        fi
+        systemctl disable "$u.service" >/dev/null 2>&1 || true
+    done
+
+    if ((${#pkgs[@]})); then
+        case "$DISTRO_FAMILY" in
+            debian)
+                DEBIAN_FRONTEND=noninteractive apt-get remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
+                    || { log_err "卸载失败，正在回滚..."; _netd_rollback; module_end; return 1; }
+                ;;
+            rhel)
+                dnf remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
+                    || { log_err "卸载失败，正在回滚..."; _netd_rollback; module_end; return 1; }
+                ;;
+            *)
+                log_warn "当前发行版不支持自动卸载，请手动移除: ${pkgs[*]}"
+                failed=1
+                ;;
+        esac
+        ((failed == 0)) && log_ok "已卸载: ${pkgs[*]}"
+    fi
+
+    # 卸载动作本身也可能把刚验证过的链路弄坏（连带删依赖、触发 reload），
+    # 所以这里必须再验一次，而不是假定上一步的结果还成立。
+    local post=''
+    if ! post="$(_netd_verify)"; then
+        log_err "卸载冲突服务后验证失败（$post），正在回滚..."
+        _netd_rollback
+        module_end
+        return 1
+    fi
+    log_ok "卸载后复验通过，网络仍然正常。"
+
+    # ---- 4. 确认 ----
+    #
+    # 两种结果都要处理干净：
+    #   确认正常 → 撤看门狗，保留新配置
+    #   确认异常 → 立刻回滚，不等看门狗
+    # 两种都不做的话（用户直接 Ctrl-C 或 SSH 断掉），看门狗到点自会回滚。
+    ui_section "确认网络"
+    printf '\n'
+    log_warn "请立刻用另一个窗口测试 SSH 能否重连、能否上网。"
+    log_warn "若 ${NETD_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚到迁移前。"
+    printf '\n'
+    if confirm "网络是否正常？" y; then
+        _netd_watchdog_confirm
+        _netd_watchdog_cleanup
+        log_ok "已确认，看门狗已撤销。"
     else
-        log_err "安装后未找到 speedtest 命令。"
+        log_info "正在立即回滚（不等看门狗）..."
+        _netd_watchdog_cleanup
+        _netd_rollback
         module_end
         return 1
     fi
 
+    ui_section "完成"
+    _netd_short_status
     module_end
 }
 
-menu_tools() {
-    local items=(
-        "Docker"
-        "GitHub CLI"
-        "nginx 主线版"
-        "Speedtest"
-    )
-    local fns=(tools_docker tools_gh tools_nginx tools_speedtest)
-    run_submenu "常用工具" items fns
+# 按当前状态写单个配置文件（先写到临时文件再 install，避免半截文件）
+_netd_write_file() {
+    local dev="$1" mode="$2" file="$3" tmp
+    tmp="$(mktemp)" || return 1
+    _netd_render "$dev" "$mode" \
+        "$(_netd_addrs4 "$dev" | tr '\n' ' ')" \
+        "$(_netd_addrs6 "$dev" | tr '\n' ' ')" \
+        "$(_netd_gateways 4 "$dev" | tr '\n' ' ')$(_netd_gateways 6 "$dev" | tr '\n' ' ')" \
+        "$(_netd_extra_routes 4 "$dev" | tr '\n' ' ')" \
+        "$(_netd_mtu "$dev")" >"$tmp" || { rm -f "$tmp"; return 1; }
+    install -m 0644 "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    return 0
 }
 
-register_module "tools" "常用工具" "menu_tools" "Docker / gh / nginx / 测速"
+_netd_short_status() {
+    local dev
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        ui_kv "$dev" "$(_netd_addrs4 "$dev" | head -1)  ${C_DIM}网关 $(_netd_gateways 4 "$dev" | head -1)${C_RESET}"
+    done < <(_netd_phys_links)
+}
+
+menu_networkd() {
+    local items=(
+        "状态查看"
+        "启用 systemd-networkd"
+    )
+    local fns=(netd_status netd_enable)
+    run_submenu "systemd-networkd" items fns
+}
+
+register_module "networkd" "网络管理" "menu_networkd" "启用 systemd-networkd"
 
 
 # ════════════════════════════════════════════════════════════
@@ -2259,371 +2750,359 @@ register_module "network" "网络设置" "menu_network" "BBR / 内核网络参�
 
 
 # ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/05-swap.sh
+#  ↓↓↓ 内联自 modules/05-resolved.sh
 # ════════════════════════════════════════════════════════════
 # ============================================================
-# 模块: Swap 管理（zram）
-# id: swap
+# 模块: systemd-resolved
+# id: resolved
 #
-# 用 systemd-zram-generator 管理压缩内存盘作为 swap。
+# 把系统切换到 systemd-resolved 做 DNS 解析。
 #
-# 为什么是 zram 而不是 swapfile：
-#   zram 把换出的页压缩后留在内存里，不碰磁盘。同样的换出量，
-#   磁盘 I/O 变成 CPU 压缩解压，机械盘和慢速云盘上差距尤其明显。
-#   代价是换出内容不可持久、压缩比取决于数据本身（通常 2:1 ~ 3:1）。
+# 三件事：
+#   1. 让 resolved 接管 /etc/resolv.conf（改成指向它维护的 stub 的符号链接）
+#   2. 识别并卸载会抢 53 端口的本地解析器（dnsmasq / unbound / named /
+#      pdns-recursor / coredns / stubby / dnscrypt-proxy）
+#   3. 上游 DNS 固定为 Cloudflare + Google（明文），不提供选择；
+#      只走明文，不启用 DoT
 #
-# 本模块做三件事：
-#   1. 删掉系统上所有 swap（文件、分区、fstab 条目），彻底切到 zram
-#   2. 写 /etc/systemd/zram-generator.conf，大小 = 内存 MB − 1
-#   3. 应用后验证 /dev/zram0 真的出现并挂成了 swap
-#
-# 「配置 zram」是一步到位的：先清空所有 swap 再建 zram，不保留
-# swapfile。清理范围是 /proc/swaps 里的全部条目加 fstab 里的 swap 行，
-# 逐个在预览里列出来 —— 仍然是明确识别的目标，不做无差别清空。
-#
-# 配置按「全新部署」语义：主配置文件与 conf.d 下的文件整份替换，
-# 写入前做快照，失败自动回滚。
+# 安全模型与 07-networkd 一致：快照 → 看门狗 → 验证 → 卸载 → 复验 → 确认。
+# 但 DNS 的失败模式不同：网络还在、解析没了，症状是「能 ping IP 不能开网页」，
+# 比断网更难察觉，所以每一步都必须用真实查询验证，不能只看服务状态。
 # ============================================================
 
-SWAP_ZRAM_CONF="${SWAP_ZRAM_CONF:-/etc/systemd/zram-generator.conf}"
-SWAP_ZRAM_CONF_D="${SWAP_ZRAM_CONF_D:-/etc/systemd/zram-generator.conf.d}"
-SWAP_STATE_DIR="${SWAP_STATE_DIR:-/run/vansour-swap}"
-SWAP_WATCHDOG_UNIT="${SWAP_WATCHDOG_UNIT:-vansour-swap-rollback}"
-SWAP_WATCHDOG_DELAY="${SWAP_WATCHDOG_DELAY:-120}"
-SWAP_SYSCTL_CONF="${SWAP_SYSCTL_CONF:-/etc/sysctl.d/99-vansour-swap.conf}"
-# 旧版本写的同一个文件，启用时顺手清掉 —— 两份并存时后加载的那份赢，
-# 留着会让 swappiness 的实际取值取决于文件名排序。
-SWAP_SYSCTL_LEGACY="${SWAP_SYSCTL_LEGACY:-/etc/sysctl.d/99-linux-toolkit-swap.conf}"
-SWAP_SWAPPINESS="${SWAP_SWAPPINESS:-100}"
-SWAP_FSTAB="${SWAP_FSTAB:-/etc/fstab}"
-SWAP_FILE="${SWAP_FILE:-/swapfile}"
-
-# swappiness：系统上只剩 zram 时，换出到内存盘比换出到磁盘便宜，
-# 宁可多换出一些，把页缓存留给磁盘读。
-
-# ============================================================
-# 取数
-# ============================================================
-_swap_mem_mb() {
-    local kb
-    kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null)"
-    [[ "$kb" =~ ^[0-9]+$ ]] && ((kb >= 2048)) || return 1
-    printf '%s' "$((kb / 1024))"
-}
-
-# zram 大小 = 内存 MB − 1。
-# 减 1 是为了让 zram 的设备容量略小于物理内存，避免内核在极端压力下
-# 把「可换出的空间」算成与内存等量而失去余量。
-_swap_zram_size_mb() {
-    local mem
-    mem="$(_swap_mem_mb)" || return 1
-    ((mem > 64)) || mem=65
-    printf '%s' "$((mem - 1))"
-}
-
-_swap_human_mb() {
-    awk -v m="${1:-0}" 'BEGIN{
-        if      (m >= 1048576) printf "%.1f TB", m / 1048576;
-        else if (m >= 1024)    printf "%.1f GB", m / 1024;
-        else                   printf "%d MB", m;
-    }'
-}
-
-_swap_human_kb() {
-    awk -v k="${1:-0}" 'BEGIN{
-        if      (k >= 1048576) printf "%.1f GB", k / 1048576;
-        else if (k >= 1024)    printf "%.0f MB", k / 1024;
-        else                   printf "%.0f KB", k;
-    }'
-}
-
-# /proc/swaps 里文件形式的 swap（排除分区与 zram）
-_swap_active_files() {
-    awk 'NR > 1 && $1 ~ /^\// && $1 !~ /^\/dev\// { print $1 }' /proc/swaps 2>/dev/null
-}
-
-_swap_active_all() {
-    awk 'NR > 1 { print $1 }' /proc/swaps 2>/dev/null
-}
-
-_swap_is_active() {
-    local path="$1"
-    awk -v p="$path" 'NR > 1 && $1 == p { f = 1 } END { exit !f }' /proc/swaps 2>/dev/null
-}
+RESOLVED_CONF_FILE="${RESOLVED_CONF_FILE:-/etc/systemd/resolved.conf}"
+RESOLVED_DROPIN_DIR="${RESOLVED_DROPIN_DIR:-/etc/systemd/resolved.conf.d}"
+RESOLVED_OUR_DROPIN="${RESOLVED_OUR_DROPIN:-$RESOLVED_DROPIN_DIR/99-vansour-resolved.conf}"
+RESOLVED_STUB="${RESOLVED_STUB:-/run/systemd/resolve/stub-resolv.conf}"
+RESOLVED_STATE_DIR="${RESOLVED_STATE_DIR:-/run/vansour-resolved}"
+RESOLVED_WATCHDOG_UNIT="${RESOLVED_WATCHDOG_UNIT:-vansour-resolved-rollback}"
+RESOLVED_WATCHDOG_DELAY="${RESOLVED_WATCHDOG_DELAY:-120}"
+RESOLVED_PROBE_NAME="${RESOLVED_PROBE_NAME:-example.com}"
+RESOLV_CONF="${RESOLV_CONF:-/etc/resolv.conf}"
 
 # ------------------------------------------------------------
-# zram 探测
+# 上游 DNS：固定 Cloudflare + Google，只写明文
+#
+# 每家配两个地址：只写一个 nameserver 等于单点故障，主地址挂了
+# 整体就不可用。
+#
+# 只保留明文 —— DoT 需要 853 端口与证书主机名校验，是另一套流程，
+# 本模块不提供。
 # ------------------------------------------------------------
-_swap_zram_pkg_installed() {
+RESOLVED_DNS_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4)
+RESOLVED_DNS_V6=(
+    2606:4700:4700::1111 2606:4700:4700::1001
+    2001:4860:4860::8888 2001:4860:4860::8844
+)
+
+# 本机是否真的有可用的 IPv4 / IPv6。
+# 判据是默认路由而不是「有没有地址」：只有 link-local 的 IPv6 地址
+# 写进去也无法解析。
+_resolved_has_ipv4() {
+    ip -4 route show default 2>/dev/null | grep -q .
+}
+
+_resolved_has_ipv6() {
+    ip -6 route show default 2>/dev/null | grep -q .
+}
+
+# 要写入的 DNS 列表（空格分隔）。只含明文地址，不含 DoT 的 #主机名。
+_resolved_upstream_dns() {
+    local out=()
+    _resolved_has_ipv4 && out+=("${RESOLVED_DNS_V4[@]}")
+    _resolved_has_ipv6 && out+=("${RESOLVED_DNS_V6[@]}")
+    # 两个协议栈都没有默认路由时退回 IPv4 那组：配置总得写点东西，
+    # 而且这种机器本来就上不了网，写什么都不会更糟。
+    ((${#out[@]})) || out=("${RESOLVED_DNS_V4[@]}")
+    printf '%s\n' "${out[@]}"
+}
+
+# 解析是否真的能用。用 getent 走系统 NSS 链路，等价于普通程序的行为。
+# 只查一次不够：resolved 刚重启时它自己的上游连接尚未建立。
+_resolved_probe_system() {
+    getent hosts "$RESOLVED_PROBE_NAME" >/dev/null 2>&1
+}
+
+# 直接问指定 DNS 服务器能否解析。
+#   0 = 可用   1 = 不可用   2 = 系统上没有查询工具，无法判断
+#
+# nslookup 有 bind / busybox 等多个实现，退出码语义不完全一致，而失败
+# 信息（timed out / SERVFAIL 等）一定会出现在输出里。以输出为准更稳。
+_resolved_probe_server() {
+    local server="$1" out rc
+
+    if have_cmd dig; then
+        out="$(dig +short +time=3 +tries=1 "@$server" "$RESOLVED_PROBE_NAME" A 2>&1)" && rc=0 || rc=$?
+        ((rc == 0)) && [[ -n "$out" ]] && return 0
+        return 1
+    fi
+
+    if have_cmd host; then
+        out="$(host -W 3 "$RESOLVED_PROBE_NAME" "$server" 2>&1)" && rc=0 || rc=$?
+        ((rc == 0)) && printf '%s' "$out" | grep -q 'has address' && return 0
+        return 1
+    fi
+
+    local is_busybox=0
+    if have_cmd nslookup; then
+        out="$(nslookup "$RESOLVED_PROBE_NAME" "$server" 2>&1)"
+    elif have_cmd busybox; then
+        is_busybox=1
+        out="$(busybox nslookup "$RESOLVED_PROBE_NAME" "$server" 2>&1)"
+    else
+        return 2
+    fi
+
+    if printf '%s' "$out" | grep -qiE 'timed out|no servers could be reached|SERVFAIL|REFUSED|NXDOMAIN|can.t find'; then
+        return 1
+    fi
+    if ((is_busybox)); then
+        printf '%s' "$out" | grep -q 'Name:' && return 0
+    else
+        printf '%s' "$out" | grep -q 'Non-authoritative answer' && return 0
+    fi
+    return 1
+}
+
+# nsswitch.conf 里 resolve 模块的位置。不在 hosts 行里的话，
+# 即使 resolved 在跑，glibc 也不会用它（只有 resolvectl 这类走 D-Bus 的会）。
+_resolved_nss_ok() {
+    local line
+    line="$(awk '$1 == "hosts:" { print; exit }' /etc/nsswitch.conf 2>/dev/null)"
+    [[ -n "$line" ]] || return 1
+    [[ "$line" == *resolve* ]]
+}
+
+# ============================================================
+# 冲突探测
+# ============================================================
+_resolved_conflict_units() {
+    local u
+    for u in "${RESOLVED_CONFLICT_UNITS[@]}"; do
+        _resolved_unit_installed "$u" && printf '%s\n' "$u"
+    done
+}
+
+_resolved_pkg_installed() {
     case "$DISTRO_FAMILY" in
-        debian) dpkg-query -W -f='${Status}' systemd-zram-generator 2>/dev/null | grep -q 'install ok installed' ;;
-        rhel)   rpm -q systemd-zram-generator >/dev/null 2>&1 ;;
+        debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed' ;;
+        rhel)   rpm -q "$1" >/dev/null 2>&1 ;;
         *)      return 1 ;;
     esac
 }
 
-_swap_zram_generator_present() {
-    [[ -x /usr/lib/systemd/system-generators/zram-generator ]]
+_resolved_conflict_pkgs() {
+    local list_name=""
+    case "$DISTRO_FAMILY" in
+        debian) list_name="RESOLVED_CONFLICT_PKGS_DEB" ;;
+        rhel)   list_name="RESOLVED_CONFLICT_PKGS_RHEL" ;;
+        *)      return 0 ;;
+    esac
+    local -n _rp="$list_name"
+    local p
+    for p in "${_rp[@]}"; do
+        _resolved_pkg_installed "$p" && printf '%s\n' "$p"
+    done
 }
 
-# 当前生效的 zram swap 设备（/dev/zramN）
-_swap_zram_devices() {
-    awk 'NR > 1 && $1 ~ /^\/dev\/zram/ { print $1 }' /proc/swaps 2>/dev/null
+# 卸载模拟。输出每行一个包名，与 07-networkd 里的实现保持同一套解析。
+_resolved_remove_simulate() {
+    (($#)) || return 0
+    case "$DISTRO_FAMILY" in
+        debian)
+            DEBIAN_FRONTEND=noninteractive apt-get remove -s -- "$@" 2>/dev/null \
+                | awk '
+                    /^The following packages will be REMOVED:/ { s = 1; next }
+                    !s { next }
+                    /^[0-9]+ upgraded/ || /^$/ { exit }
+                    { for (i = 1; i <= NF; i++) print $i }
+                '
+            ;;
+        rhel) printf '%s\n' "$@" ;;
+        *)    printf '%s\n' "$@" ;;
+    esac
 }
 
-_swap_zram_sysfs() {
-    local dev="${1##*/}"
-    [[ -r "/sys/block/$dev/disksize" ]] || return 1
-    local bytes
-    bytes="$(cat "/sys/block/$dev/disksize" 2>/dev/null)"
-    [[ "$bytes" =~ ^[0-9]+$ ]] || return 1
-    printf '%s' "$((bytes / 1048576))"
-}
-
-# fstab 里指向该文件的条目
-_swap_fstab_lines() {
-    local path="$1"
-    [[ -r "$SWAP_FSTAB" ]] || return 0
-    awk -v p="$path" '$1 == p && $3 == "swap" { printf "%d\t%s\n", NR, $0 }' "$SWAP_FSTAB"
-}
-
-# 清掉系统上所有 swap，一个不留。
-#   swapoff 全部条目（含分区、zram、旧 swapfile）
-#   fstab 里所有 swap 行一并移除（第三字段为 swap 的行）
-#   /proc/swaps 里指向普通文件的条目，文件本身也删掉
-#
-# 回滚所需的 fstab 原文由调用方在动手前快照，这里只管清干净。
-_swap_clear_all() {
-    local entry type fail=0
-
-    # 1) 全部 swapoff
-    while read -r entry type _; do
-        [[ -n "$entry" ]] || continue
-        [[ "$entry" == "Filename" ]] && continue
-        if swapoff "$entry" 2>/dev/null; then
-            log_ok "已关闭 $entry（$type）"
-        else
-            log_err "swapoff $entry 失败"
-            fail=1
-        fi
-    done < /proc/swaps
-
-    # 2) 删掉文件形式的 swap 文件本身（分区不能删，
-    #    它的数据在块设备上，swapoff 就够了）
-    local f
-    while IFS= read -r f; do
-        [[ -n "$f" ]] || continue
-        if rm -f "$f" 2>/dev/null; then
-            log_ok "已删除 $f"
-        else
-            log_err "删除 $f 失败"
-            fail=1
-        fi
-    done < <(_swap_active_files)
-
-    # 3) fstab 里所有 swap 行
-    if [[ -r "$SWAP_FSTAB" ]] && grep -qE '^[^#]*[[:space:]]swap[[:space:]]' "$SWAP_FSTAB"; then
-        local tmp
-        tmp="$(mktemp)" || return 1
-        if awk '!(NF >= 3 && $3 == "swap")' "$SWAP_FSTAB" >"$tmp" \
-           && install_keep_mode "$tmp" "$SWAP_FSTAB"; then
-            log_ok "已移除 $SWAP_FSTAB 中的 swap 条目"
-        else
-            log_err "清理 $SWAP_FSTAB 失败"
-            fail=1
-        fi
-        rm -f "$tmp"
-    fi
-
-    ((fail)) && return 1
+# 卸载预览里出现关键包就拒绝。按包名精确比对，不做子串匹配。
+_resolved_purge_guard() {
+    local removal="$1" line bad tok
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        for tok in $line; do
+            tok="${tok%%:*}"
+            for bad in "${RESOLVED_PURGE_FORBIDDEN[@]}"; do
+                if [[ "$tok" == "$bad" || "$tok" == "$bad"-* ]]; then
+                    printf '%s' "$tok"
+                    return 1
+                fi
+            done
+        done
+    done <<<"$removal"
     return 0
 }
 
-# 预览用：即将被清掉的 swap 条目与 fstab 行
-_swap_list_all_swaps() {
-    local entry type
-    while read -r entry type _; do
-        [[ -n "$entry" ]] || continue
-        [[ "$entry" == "Filename" ]] && continue
-        printf '%s\t%s\n' "$entry" "$type"
-    done < /proc/swaps
-}
-
-_swap_list_fstab_swaps() {
-    [[ -r "$SWAP_FSTAB" ]] || return 0
-    awk 'NF >= 3 && $3 == "swap" { printf "%d\t%s\n", NR, $0 }' "$SWAP_FSTAB"
-}
-
-# ------------------------------------------------------------
-# 展示
-# ------------------------------------------------------------
-_swap_show_table() {
-    local name type size used prio
-    printf '  %s%s%s\n' "$C_DIM" \
-        "$(printf '%s %s %s %s %s' \
-            "$(_pad_right "名称" 26)" "$(_pad_right "类型" 8)" \
-            "$(_pad_right "大小" 10)" "$(_pad_right "已用" 10)" "优先级")" "$C_RESET"
-    while read -r name type size used prio; do
-        [[ "$name" == "Filename" ]] && continue
-        printf '  %s %s %s %s %s\n' \
-            "$(_pad_right "$name" 26)" "$(_pad_right "$type" 8)" \
-            "$(_pad_right "$(_swap_human_kb "$size")" 10)" \
-            "$(_pad_right "$(_swap_human_kb "$used")" 10)" "${prio:--}"
-    done < /proc/swaps
-}
-
-# ------------------------------------------------------------
-# 配置渲染 / 写入
-# ------------------------------------------------------------
-_swap_zram_render() {
-    local size_mb="$1"
-    printf '# 由 Linux 一键配置脚本生成，请勿手工编辑\n'
-    printf '# 生成方式: 「Swap 管理 → 配置 zram」\n'
-    printf '#\n'
-    printf '# 大小 = 内存 MB − 1（当前为 %s MB）。\n' "$size_mb"
-    printf '# zram-size 里的 ram 是 MiB 单位的 MemTotal。\n\n'
-    printf '[zram0]\n'
-    printf 'zram-size = ram - 1\n'
-    # 优先级高于普通 swapfile（-1 到 -2）。本模块会清掉所有磁盘
-    # swap，这个值主要是为了将来有人手工加回 swapfile 时 zram 仍然优先。
-    printf 'swap-priority = 100\n'
-    return 0
-}
-
-_swap_write_conf() {
-    local tmp
-    mkdir -p "$(dirname "$SWAP_ZRAM_CONF")" || return 1
-    tmp="$(mktemp)" || return 1
-    _swap_zram_render "$(_swap_zram_size_mb)" >"$tmp" || { rm -f "$tmp"; return 1; }
-    install_keep_mode "$tmp" "$SWAP_ZRAM_CONF" || { rm -f "$tmp"; return 1; }
-    rm -f "$tmp"
-    return 0
-}
-
-_swap_write_sysctl() {
-    mkdir -p "$(dirname "$SWAP_SYSCTL_CONF")" || return 1
-    {
-        printf '# 由 Linux 一键配置脚本生成\n'
-        printf '# 有 zram 时 swappiness 调高：换出到内存盘比换出到磁盘便宜。\n'
-        printf 'vm.swappiness = %s\n' "$SWAP_SWAPPINESS"
-    } >"$SWAP_SYSCTL_CONF"
-}
-
-# ------------------------------------------------------------
-# 快照 / 回滚
-# ------------------------------------------------------------
-_swap_snapshot() {
-    local dir="$SWAP_STATE_DIR"
-    local -a victims=("$SWAP_ZRAM_CONF" "$SWAP_SYSCTL_CONF" "$SWAP_SYSCTL_LEGACY")
-    local f
-
+# ============================================================
+# 现场快照 / 回滚
+# ============================================================
+_resolved_snapshot() {
+    local dir="$RESOLVED_STATE_DIR"
     rm -rf "$dir"
     mkdir -p "$dir" || return 1
 
-    # 整个 conf.d 目录与主配置。我们写入时会清空 conf.d，
-    # 所以每个文件都得记下来（含我们自己那份，即使还不存在）。
+    # /etc/resolv.conf 按字节复制，符号链接按链接复制（cp -a 保留相对目标）
+    local r="${RESOLV_CONF:-/etc/resolv.conf}"
+    if [[ -e "$r" || -L "$r" ]]; then
+        cp -a "$r" "$dir/resolv.conf" 2>/dev/null || return 1
+        printf '1\n' >"$dir/resolv_existed"
+    else
+        printf '0\n' >"$dir/resolv_existed"
+    fi
+
+    # resolved 的服务启用状态与运行状态
+    local state
+    state="$(systemctl is-enabled systemd-resolved 2>/dev/null || true)"
+    printf '%s\n' "${state:-disabled}" >"$dir/resolved_was_enabled"
+    if _resolved_active; then
+        printf '1\n' >"$dir/resolved_was_active"
+    else
+        printf '0\n' >"$dir/resolved_was_active"
+    fi
+
+    # 主配置与 drop-in 目录下的全部文件。启用时两者都会被删掉换成本
+    # 工具的一份，回滚必须原样放回 —— 包括别的工具写的 drop-in。
+    # 主配置与我们自己的目标文件必须无条件列入（即使还不存在）——
+    # 回滚要负责把它们删掉，只记「当时存在的文件」会漏掉我们新建的那份。
+    local -a victims=("$RESOLVED_CONF_FILE" "$RESOLVED_OUR_DROPIN")
+    local f
     shopt -s nullglob
-    for f in "$SWAP_ZRAM_CONF_D"/*; do
+    for f in "$RESOLVED_DROPIN_DIR"/*; do
         [[ -f "$f" ]] || continue
-        [[ "$f" == "$SWAP_ZRAM_CONF" ]] && continue
+        [[ "$f" == "$RESOLVED_OUR_DROPIN" ]] && continue
         victims+=("$f")
     done
     shopt -u nullglob
-
     files_snapshot "$dir/conf" "${victims[@]}" || return 1
 
-    # 正在使用的 swap 设备，回滚时据此重新启用
-    _swap_active_all >"$dir/active_swaps"
+    # 冲突单元与软件包
+    : >"$dir/units"
+    local u
+    for u in "${RESOLVED_CONFLICT_UNITS[@]}"; do
+        state="$(systemctl is-enabled "$u.service" 2>/dev/null || true)"
+        printf '%s %s\n' "$u" "${state:-not-found}" >>"$dir/units"
+    done
 
-    # fstab 整份备份：_swap_clear_all 会移除其中所有 swap 行，
-    # 回滚必须原样放回（包括与本模块无关的 swap 分区条目）。
-    if [[ -e "$SWAP_FSTAB" ]]; then
-        cp -a "$SWAP_FSTAB" "$dir/fstab" 2>/dev/null || return 1
-        printf '1\n' >"$dir/fstab_existed"
-    else
-        printf '0\n' >"$dir/fstab_existed"
-    fi
-
-    # 文件形式的 swap：内容不备份（可能有几十 GB），只记清单与大小。
-    # 回滚时用 fallocate 重建再 mkswap —— 换出的页本来就无法恢复，
-    # 恢复的是「有这块 swap」这件事本身。
-    : >"$dir/swapfiles"
-    local f sz
-    while IFS= read -r f; do
-        [[ -n "$f" ]] || continue
-        sz="$(stat -c %s "$f" 2>/dev/null)"
-        [[ "$sz" =~ ^[0-9]+$ ]] || continue
-        printf '%s\t%s\n' "$f" "$sz" >>"$dir/swapfiles"
-    done < <(_swap_active_files)
-
-    # 管理路径即使当前没启用、也不在 /proc/swaps 里，只要文件在就记下
-    if [[ -e "$SWAP_FILE" ]] && ! grep -qxF "$SWAP_FILE" <(cut -f1 "$dir/swapfiles" 2>/dev/null); then
-        sz="$(stat -c %s "$SWAP_FILE" 2>/dev/null)"
-        [[ "$sz" =~ ^[0-9]+$ ]] && printf '%s\t%s\n' "$SWAP_FILE" "$sz" >>"$dir/swapfiles"
-    fi
+    _resolved_snapshot_pkgs >"$dir/packages"
     return 0
 }
 
-_swap_rollback() {
-    local dir="$SWAP_STATE_DIR"
+# 要记的包 = 冲突包 + 模拟卸载会连带删掉的包，输出 pkg=version。
+# 记版本是为了回滚时装回原样，而不是被升级到仓库当前版本。
+_resolved_snapshot_pkgs() {
+    local pkgs=() names=() p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && pkgs+=("$p")
+    done < <(_resolved_conflict_pkgs)
+    ((${#pkgs[@]})) || return 0
+
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && names+=("$p")
+    done < <(
+        printf '%s\n' "${pkgs[@]}"
+        _resolved_remove_simulate "${pkgs[@]}" \
+            | grep -v '^$' \
+            | grep -vxF -f <(printf '%s\n' "${pkgs[@]}")
+    )
+
+    local n
+    for n in "${names[@]}"; do
+        case "$DISTRO_FAMILY" in
+            debian)
+                p="$(dpkg-query -W -f='${Version}' "$n" 2>/dev/null)"
+                [[ -n "$p" ]] && printf '%s=%s\n' "$n" "$p"
+                ;;
+            rhel)
+                p="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$n" 2>/dev/null)"
+                [[ -n "$p" && "$p" != *"not installed"* ]] && printf '%s=%s\n' "$n" "$p"
+                ;;
+        esac
+    done
+}
+
+# 回滚。顺序很关键：先恢复 /etc/resolv.conf，系统立刻找回解析能力，
+# 再慢慢处理服务与软件包 —— 解析恢复得越早，回滚过程中的可用性越好。
+_resolved_rollback() {
+    local dir="$RESOLVED_STATE_DIR"
+    local r="${RESOLV_CONF:-/etc/resolv.conf}"
 
     if [[ ! -d "$dir" ]]; then
         log_warn "找不到现场快照 $dir，无法自动回滚。"
         return 1
     fi
 
-    log_info "正在回滚到变更前的状态..."
+    log_info "正在回滚到迁移前的状态..."
 
-    # 1) 停掉 zram，避免与恢复后的 swap 抢占
-    local dev
-    while IFS= read -r dev; do
-        [[ -n "$dev" ]] || continue
-        swapoff "$dev" 2>/dev/null || true
-    done < <(_swap_zram_devices)
+    # 1) resolv.conf 立即还原
+    if [[ -e "$dir/resolv_existed" ]] && [[ "$(cat "$dir/resolv_existed")" == "1" ]]; then
+        rm -f "$r"
+        cp -a "$dir/resolv.conf" "$r" 2>/dev/null || true
+    else
+        rm -f "$r"
+    fi
 
-    # 2) 配置文件还原
+    # 2) 主配置与 drop-in 全部还原（原本没有的会被删掉）
     files_restore "$dir/conf"
 
-    # 3) fstab 整份放回。原本不存在就删掉，不能留个我们建的文件。
-    if [[ -f "$dir/fstab_existed" ]] && [[ "$(cat "$dir/fstab_existed")" == "1" ]]; then
-        rm -f "$SWAP_FSTAB"
-        cp -a "$dir/fstab" "$SWAP_FSTAB" 2>/dev/null || true
+    # 3) 重装软件包（在恢复单元状态之前，否则 start 找不到单元）
+    local specs=() names=() spec
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        specs+=("$spec")
+        names+=("${spec%%=*}")
+    done <"$dir/packages" 2>/dev/null
+    if ((${#specs[@]})); then
+        log_info "重新安装 ${#specs[@]} 个软件包..."
+        case "$DISTRO_FAMILY" in
+            debian)
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
+                    -- "${specs[@]}" >/dev/null 2>&1 \
+                    || log_warn "重装软件包失败，请手动执行: apt-get install ${names[*]}"
+                ;;
+            rhel)
+                dnf install -y -- "${names[@]}" >/dev/null 2>&1 \
+                    || log_warn "重装软件包失败，请手动执行: dnf install ${names[*]}"
+                ;;
+        esac
+    fi
+
+    # 4) 恢复冲突单元状态。not-found 表示原本就没有，跳过。
+    local u state
+    while read -r u state; do
+        [[ -n "$u" ]] || continue
+        [[ "$state" == "not-found" ]] && continue
+        systemctl unmask "$u.service" >/dev/null 2>&1 || true
+        case "$state" in
+            enabled)
+                systemctl enable "$u.service" >/dev/null 2>&1 || true
+                systemctl start "$u.service" >/dev/null 2>&1 || true
+                ;;
+            masked)  systemctl mask "$u.service" >/dev/null 2>&1 || true ;;
+            *)       systemctl disable "$u.service" >/dev/null 2>&1 || true ;;
+        esac
+    done <"$dir/units" 2>/dev/null
+
+    # 5) resolved 回到原来的启用/运行状态
+    if [[ -f "$dir/resolved_was_enabled" ]]; then
+        case "$(cat "$dir/resolved_was_enabled")" in
+            enabled)  systemctl enable systemd-resolved >/dev/null 2>&1 || true ;;
+            masked)   systemctl mask systemd-resolved >/dev/null 2>&1 || true ;;
+            *)        systemctl disable systemd-resolved >/dev/null 2>&1 || true ;;
+        esac
+    fi
+    if [[ -f "$dir/resolved_was_active" ]] && [[ "$(cat "$dir/resolved_was_active")" == "0" ]]; then
+        systemctl stop systemd-resolved >/dev/null 2>&1 || true
     else
-        rm -f "$SWAP_FSTAB"
+        systemctl restart systemd-resolved >/dev/null 2>&1 || true
     fi
-
-    # 4) 重建被删掉的 swapfile，并按原清单重新 swapon
-    local path size
-    if [[ -f "$dir/swapfiles" ]]; then
-        while IFS=$'\t' read -r path size; do
-            [[ -n "$path" && -n "$size" ]] || continue
-            if [[ ! -e "$path" ]]; then
-                if have_cmd fallocate && fallocate -l "$size" "$path" 2>/dev/null; then
-                    :
-                elif have_cmd dd; then
-                    dd if=/dev/zero of="$path" bs=1M count="$((size / 1048576))" 2>/dev/null || true
-                fi
-                chmod 600 "$path" 2>/dev/null || true
-                mkswap "$path" >/dev/null 2>&1 || true
-            fi
-            if grep -qxF "$path" "$dir/active_swaps" 2>/dev/null; then
-                swapon "$path" 2>/dev/null || true
-            fi
-        done <"$dir/swapfiles"
-    fi
-
-    # 5) 非文件形式的 swap（分区、zram）原本启用的，重新启用
-    local entry
-    while IFS= read -r entry; do
-        [[ -n "$entry" ]] || continue
-        [[ -e "$entry" ]] || continue
-        _swap_is_active "$entry" && continue
-        swapon "$entry" 2>/dev/null || true
-    done <"$dir/active_swaps" 2>/dev/null
-
-    # 6) 让 zram-generator 按恢复后的配置重建设备
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl restart systemd-zram-setup@zram0.service >/dev/null 2>&1 || true
 
     rm -rf "$dir"
     log_ok "回滚完成。"
@@ -2631,404 +3110,540 @@ _swap_rollback() {
 }
 
 # ============================================================
-# 看门狗（与其它模块同一套做法）
+# 看门狗（与 07-networkd 同一套做法）
 # ============================================================
-_swap_watchdog_arm() {
-    local script="$SWAP_STATE_DIR/rollback.sh"
-    mkdir -p "$SWAP_STATE_DIR" || return 1
+_resolved_watchdog_arm() {
+    local script="$RESOLVED_STATE_DIR/rollback.sh"
+    mkdir -p "$RESOLVED_STATE_DIR" || return 1
 
     {
         printf '#!/usr/bin/env bash\nset -uo pipefail\n'
         declare -f have_cmd log_info log_warn log_ok log_err log_debug \
-                    _swap_zram_devices _swap_rollback files_restore \
-                    _ts _log_write _log_rotate
-        # 脚本带 set -u：每个被引用的变量都必须有确定的值
-        printf 'SWAP_STATE_DIR=%q\n' "$SWAP_STATE_DIR"
-        printf 'SWAP_ZRAM_CONF=%q\n' "$SWAP_ZRAM_CONF"
-        printf 'SWAP_ZRAM_CONF_D=%q\n' "$SWAP_ZRAM_CONF_D"
-        printf 'SWAP_SYSCTL_CONF=%q\n' "$SWAP_SYSCTL_CONF"
-        printf 'SWAP_FSTAB=%q\n' "$SWAP_FSTAB"
-        printf 'SWAP_FILE=%q\n' "$SWAP_FILE"
+                    _resolved_active _resolved_rollback \
+                    files_restore _ts _log_write _log_rotate
+        # 脚本带 set -u：每个被引用的变量都必须有确定的值，少一个就当场退出，
+        # 保护等于没有。
+        printf 'RESOLVED_STATE_DIR=%q\n' "$RESOLVED_STATE_DIR"
+        printf 'RESOLV_CONF=%q\n' "${RESOLV_CONF:-/etc/resolv.conf}"
+        printf 'RESOLVED_OUR_DROPIN=%q\n' "$RESOLVED_OUR_DROPIN"
+        printf 'RESOLVED_DROPIN_DIR=%q\n' "$RESOLVED_DROPIN_DIR"
+        printf 'RESOLVED_CONF_FILE=%q\n' "$RESOLVED_CONF_FILE"
+        printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
         printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
             "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
         printf 'LOG_LEVEL=%q LOG_MAX_BYTES=%q LOG_FILE=%q\n' \
             "${LOG_LEVEL:-info}" "${LOG_MAX_BYTES:-1048576}" "${LOG_FILE:-/var/log/linux-toolkit.log}"
         printf '\n'
-        printf 'if [[ -e %q ]]; then\n' "$SWAP_STATE_DIR/confirmed"
-        printf '  echo "已确认 swap 正常，跳过回滚"\n'
+        printf 'if [[ -e %q ]]; then\n' "$RESOLVED_STATE_DIR/confirmed"
+        printf '  echo "已确认解析正常，跳过回滚"\n'
         printf 'else\n'
         printf '  echo "未在时限内确认，开始自动回滚"\n'
-        printf '  _swap_rollback\n'
+        printf '  _resolved_rollback\n'
         printf 'fi\n'
-        printf 'rm -rf %q\n' "$SWAP_STATE_DIR"
+        printf 'rm -rf %q\n' "$RESOLVED_STATE_DIR"
     } >"$script" || return 1
     chmod +x "$script" || return 1
 
     have_cmd systemctl || return 1
-    systemctl reset-failed "$SWAP_WATCHDOG_UNIT.timer" "$SWAP_WATCHDOG_UNIT.service" \
+    systemctl reset-failed "$RESOLVED_WATCHDOG_UNIT.timer" "$RESOLVED_WATCHDOG_UNIT.service" \
         >/dev/null 2>&1 || true
-    systemd-run --unit="$SWAP_WATCHDOG_UNIT" --on-active="$SWAP_WATCHDOG_DELAY" \
-        --description="swap 配置看门狗（超时自动回滚）" \
+    systemd-run --unit="$RESOLVED_WATCHDOG_UNIT" --on-active="$RESOLVED_WATCHDOG_DELAY" \
+        --description="resolved 迁移看门狗（超时自动回滚）" \
         /bin/bash "$script" >/dev/null 2>&1 || {
         log_err "无法启动看门狗（systemd-run 失败）。"
         return 1
     }
-    log_ok "看门狗已启动：${SWAP_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
+    log_ok "看门狗已启动：${RESOLVED_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
     return 0
 }
 
-_swap_watchdog_confirm() {
-    mkdir -p "$SWAP_STATE_DIR" && : >"$SWAP_STATE_DIR/confirmed" || return 1
-    systemctl stop "$SWAP_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl stop "$SWAP_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "$SWAP_WATCHDOG_UNIT.timer" "$SWAP_WATCHDOG_UNIT.service" \
+_resolved_watchdog_confirm() {
+    mkdir -p "$RESOLVED_STATE_DIR" && : >"$RESOLVED_STATE_DIR/confirmed" || return 1
+    systemctl stop "$RESOLVED_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$RESOLVED_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$RESOLVED_WATCHDOG_UNIT.timer" "$RESOLVED_WATCHDOG_UNIT.service" \
         >/dev/null 2>&1 || true
     return 0
 }
 
-_swap_watchdog_cleanup() {
-    systemctl stop "$SWAP_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl stop "$SWAP_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "$SWAP_WATCHDOG_UNIT.timer" "$SWAP_WATCHDOG_UNIT.service" \
+_resolved_watchdog_cleanup() {
+    systemctl stop "$RESOLVED_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$RESOLVED_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$RESOLVED_WATCHDOG_UNIT.timer" "$RESOLVED_WATCHDOG_UNIT.service" \
         >/dev/null 2>&1 || true
-    rm -rf "$SWAP_STATE_DIR"
+    rm -rf "$RESOLVED_STATE_DIR"
     return 0
 }
 
 # ============================================================
-# 验证
+# 写入 / 验证
 # ============================================================
-# zram 生效的判据：/dev/zram0 出现在 /proc/swaps 里。
-# 不看 systemd-zram-setup@zram0.service 的 active 状态 —— 它是一次性
-# 单元，执行完就是 inactive(dead) 而 RemainAfterExit 未必为真，
-# 拿它当判据会把成功误判成失败。
-_swap_verify() {
-    local devs
-    devs="$(_swap_zram_devices)"
-    [[ -n "$devs" ]] || { printf '/proc/swaps 里没有 /dev/zramN'; return 1; }
+
+# 把上游 DNS 写进本工具的 drop-in。
+# 不直接改 resolved.conf：那是 systemd 包的 conffile，改它会让 apt 升级时
+# 弹 dpkg 提示，选错就把配置丢了（07 模块里的同类理由）。
+_resolved_write_dropin() {
+    local dns="$1" tmp
+    mkdir -p "$RESOLVED_DROPIN_DIR" || return 1
+    tmp="$(mktemp)" || return 1
+    {
+        printf '# 由 Linux 一键配置脚本生成，请勿手工编辑\n'
+        printf '# 生成方式: 「systemd-resolved → 启用 systemd-resolved」\n'
+        printf '[Resolve]\n'
+        if [[ -n "${dns// /}" ]]; then
+            printf 'DNS=%s\n' "$dns"
+        fi
+        # 明确清空 FallbackDNS：默认值会退到编译进二进制的公共 DNS，
+        # 与「保留现状」相悖，出问题时也不好排查。
+        printf 'FallbackDNS=\n'
+    } >"$tmp" || { rm -f "$tmp"; return 1; }
+    install -m 0644 "$tmp" "$RESOLVED_OUR_DROPIN" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
     return 0
 }
 
+# 让 /etc/resolv.conf 指向 stub。
+# 原子替换符号链接：先建临时链接再 rename，避免中间出现「文件不存在」的
+# 瞬间 —— 那一瞬间所有 DNS 查询都会失败。
+_resolved_link_resolv() {
+    local target="$1" r="${RESOLV_CONF:-/etc/resolv.conf}" tmp
+    if [[ -d "$r" ]]; then
+        log_err "$r 是目录，无法替换为符号链接"
+        return 1
+    fi
+    tmp="${r}.vansour.$$"
+    rm -f "$tmp"
+    ln -s "$target" "$tmp" 2>/dev/null || return 1
+    if ! mv -T "$tmp" "$r" 2>/dev/null; then
+        # 老 coreutils / busybox 没有 -T，退回两步式（窗口极短）
+        rm -f "$tmp"
+        ln -sfn "$target" "$r" || return 1
+    fi
+    return 0
+}
+
+# 写完后验证。三件事缺一不可：
+#   服务在跑、resolv.conf 指向 stub、真实查询能通。
+# 只查前两项会出现「服务好好的、配置也对、就是解析不出来」（上游不通）。
+_resolved_verify() {
+    _resolved_active || { printf 'systemd-resolved 没有在运行'; return 1; }
+
+    local mode
+    mode="$(_resolved_resolv_mode)"
+    [[ "$mode" == "stub" ]] || { printf 'resolv.conf 未指向 stub（当前 %s）' "$mode"; return 1; }
+
+    _resolved_nss_ok || { printf 'nsswitch.conf 的 hosts 行里没有 resolve'; return 1; }
+
+    local i
+    for ((i = 0; i < 10; i++)); do
+        _resolved_probe_system && return 0
+        sleep 1
+    done
+    printf '域名解析失败（%s）' "$RESOLVED_PROBE_NAME"
+    return 1
+}
+
 # ============================================================
-# 1) 状态查看
+# 界面
 # ============================================================
-swap_status() {
-    local mem size
-    ui_section "内存"
-    if mem="$(_swap_mem_mb)"; then
-        ui_kv "物理内存" "${mem} MB"
-        size="$(_swap_zram_size_mb)"
-        ui_kv "建议 zram" "$(_swap_human_mb "$size")  (内存 ${mem} MB − 1 MB)"
+resolved_status() {
+    local mode
+    mode="$(_resolved_resolv_mode)"
+
+    ui_section "服务"
+    if _resolved_installed; then
+        if _resolved_active; then
+            ui_kv "systemd-resolved" "运行中"
+        else
+            ui_kv "systemd-resolved" "已安装，未运行"
+        fi
     else
-        ui_kv "物理内存" "读不到"
+        ui_kv "systemd-resolved" "未安装"
+    fi
+    if _resolved_have_systemd; then
+        ui_kv "开机自启" "$(systemctl is-enabled systemd-resolved 2>/dev/null || echo 未知)"
+    else
+        ui_kv "systemd" "未运行"
     fi
 
-    ui_section "当前生效的 Swap"
-    if [[ -n "$(_swap_active_all)" ]]; then
-        _swap_show_table
-    else
-        printf '  %s未启用任何 swap%s\n' "$C_DIM" "$C_RESET"
+    ui_section "resolv.conf"
+    ui_kv "路径" "${RESOLV_CONF:-/etc/resolv.conf}"
+    ui_kv "模式" "$(_resolved_mode_label "$mode")"
+    if [[ -L "${RESOLV_CONF:-/etc/resolv.conf}" ]]; then
+        ui_kv "指向" "$(readlink "${RESOLV_CONF:-/etc/resolv.conf}" 2>/dev/null)"
     fi
 
-    ui_section "zram"
-    if _swap_zram_pkg_installed; then
-        ui_kv "软件包" "systemd-zram-generator 已安装"
+    ui_section "上游 DNS（启用时将写入的固定值）"
+    local dns
+    dns="$(_resolved_upstream_dns | tr '\n' ' ')"
+    ui_kv "Cloudflare / Google" "${dns% }"
+    ui_kv "地址族" "IPv4 $(_resolved_has_ipv4 && echo 有 || echo 无) / IPv6 $(_resolved_has_ipv6 && echo 有 || echo 无)"
+    if _resolved_nss_ok; then
+        ui_kv "NSS" "nsswitch.conf 已启用 resolve"
     else
-        ui_kv "软件包" "systemd-zram-generator 未安装"
-    fi
-    local devs
-    devs="$(_swap_zram_devices | tr '\n' ' ')"
-    ui_kv "已生效设备" "${devs:-无}"
-    if [[ -r "$SWAP_ZRAM_CONF" ]]; then
-        ui_kv "配置文件" "$SWAP_ZRAM_CONF"
-    else
-        ui_kv "配置文件" "未写入"
-    fi
-    local zsize
-    if zsize="$(_swap_zram_sysfs /dev/zram0)"; then
-        ui_kv "zram0 大小" "$(_swap_human_mb "$zsize")"
+        ui_kv "NSS" "nsswitch.conf 的 hosts 行没有 resolve —— 普通程序不会走 resolved"
     fi
 
-    ui_section "Swappiness"
-    ui_kv "当前值" "$(sysctl -n vm.swappiness 2>/dev/null || echo 未知)"
-    if [[ -e "$SWAP_SYSCTL_CONF" ]]; then
-        ui_kv "本脚本配置" "$SWAP_SYSCTL_CONF"
+    ui_section "解析自测"
+    if _resolved_probe_system; then
+        ui_kv "$RESOLVED_PROBE_NAME" "解析正常"
     else
-        ui_kv "本脚本配置" "未写入"
+        ui_kv "$RESOLVED_PROBE_NAME" "解析失败"
     fi
 
-    ui_section "旧的文件形式 Swap"
-    local files others=()
-    files="$(_swap_active_files)"
-    if [[ -n "$files" ]]; then
-        while IFS= read -r f; do printf '  %s\n' "$f"; done <<<"$files"
-        printf '  %s可执行「清理旧 swapfile」把它们换成 zram%s\n' "$C_DIM" "$C_RESET"
-    else
-        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+    ui_section "冲突的本地解析器"
+    local found=0 u holders
+    while IFS= read -r u; do
+        [[ -n "$u" ]] || continue
+        found=1
+        printf '  %s!%s %s（%s）\n' "$C_YELLOW" "$C_RESET" "$u" \
+            "$(systemctl is-active "$u.service" 2>/dev/null || echo unknown)"
+    done < <(_resolved_conflict_units)
+    holders="$(_resolved_port53_holders)"
+    if [[ -n "$holders" ]]; then
+        found=1
+        printf '  %s!%s 53 端口被占用: %s\n' "$C_YELLOW" "$C_RESET" "$(printf '%s' "$holders" | tr '\n' ' ')"
     fi
-
-    if [[ -e "$SWAP_FILE" ]]; then
-        ui_kv "$SWAP_FILE" "存在"
-    fi
-    local lines
-    lines="$(_swap_fstab_lines "$SWAP_FILE")"
-    if [[ -n "$lines" ]]; then
-        while IFS=$'\t' read -r _ text; do
-            printf '  %sfstab:%s %s\n' "$C_YELLOW" "$C_RESET" "$text"
-        done <<<"$lines"
-    fi
+    (( found )) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
 
     module_end
 }
 
-# ============================================================
-# 2) 配置 zram
-# ============================================================
-swap_zram_enable() {
+# ------------------------------------------------------------
+# 启用
+# ------------------------------------------------------------
+resolved_enable() {
     require_root
 
-    module_begin "配置 zram"
-
-    if ! [[ -d /run/systemd/system ]]; then
-        log_err "zram-generator 需要 systemd，当前系统未运行 systemd。"
+    if ! _resolved_have_systemd; then
+        module_begin "启用 systemd-resolved"
+        log_err "当前系统没有运行 systemd，无法使用 systemd-resolved。"
+        log_info "非 systemd 系统请用 unbound / dnsmasq 这类独立解析器。"
         module_end
         return 1
     fi
 
-    local mem size
-    if ! mem="$(_swap_mem_mb)"; then
-        log_err "读不到 /proc/meminfo 里的 MemTotal，算不出 zram 大小。"
-        module_end
-        return 1
-    fi
-    size="$(_swap_zram_size_mb)"
+    module_begin "启用 systemd-resolved"
 
+    # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启解析服务
+    if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] \
+       && [[ ! -e "$RESOLVED_CONF_FILE" ]] && _resolved_probe_system; then
+        log_info "systemd-resolved 已经在运行，resolv.conf 已指向 stub，解析正常。"
+        log_info "无需重复启用；上游由本模块写入的 $RESOLVED_OUR_DROPIN 决定。"
+        log_info "要换上游请重新执行本功能并在第一步选择。"
+        module_end
+        return 0
+    fi
+
+    # ---- 冲突 ----
+    local units=() pkgs=() u
+    while IFS= read -r u; do [[ -n "$u" ]] && units+=("$u"); done < <(_resolved_conflict_units)
+    local p
+    while IFS= read -r p; do [[ -n "$p" ]] && pkgs+=("$p"); done < <(_resolved_conflict_pkgs)
+
+    local removal=''
+    if ((${#pkgs[@]})); then
+        removal="$(_resolved_remove_simulate "${pkgs[@]}")"
+        local bad
+        if ! bad="$(_resolved_purge_guard "$removal")"; then
+            log_err "卸载预览里包含关键包「$bad」，已中止，未做任何修改。"
+            printf '%s\n' "$removal" | sed 's/^/    /'
+            module_end
+            return 1
+        fi
+    fi
+
+    local holders
+    holders="$(_resolved_port53_holders)"
+    if [[ -n "$holders" ]]; then
+        log_warn "53 端口被这些程序占用: $(printf '%s' "$holders" | tr '\n' ' ')"
+        log_warn "它们可能与 resolved 争抢 53 端口，启用后解析可能不稳定。"
+    fi
+
+    local nss_ok=1
+    _resolved_nss_ok || nss_ok=0
+
+    # ---- 可达性探测 ----
+    # 写进去之前先确认这些地址真的能解析，否则切换后必然解析失败，
+    # 只能靠看门狗回滚收场。
+    module_begin "探测上游 DNS"
+    local unreachable=() need_skip=0 probe_rc=0 ip
+    for ip in $(_resolved_upstream_dns); do
+        _resolved_probe_server "$ip"
+        probe_rc=$?
+        case "$probe_rc" in
+            0) log_ok "$ip 响应正常" ;;
+            2) need_skip=1; break ;;
+            *) log_warn "$ip 无响应"; unreachable+=("$ip") ;;
+        esac
+    done
+    if ((need_skip)); then
+        log_info "系统未装 dig/nslookup/host，跳过直连探测，改由应用后验证。"
+    elif ((${#unreachable[@]})); then
+        log_warn "以下 DNS 无响应: ${unreachable[*]}"
+        if ! confirm "仍要继续吗?" n; then
+            log_info "已取消，未做任何修改。"
+            module_end
+            return 0
+        fi
+    fi
+
+    # ---- 预览 ----
+    module_begin "启用 systemd-resolved · 确认"
     ui_section "当前状态"
-    ui_kv "物理内存" "${mem} MB"
-    ui_kv "将分配" "$(_swap_human_mb "$size")  (内存 ${mem} MB − 1 MB)"
-    ui_kv "优先级" "100（高于磁盘 swapfile）"
-    local devs
-    devs="$(_swap_zram_devices | tr '\n' ' ')"
-    ui_kv "当前 zram" "${devs:-无}"
+    ui_kv "服务" "$(_resolved_active && echo 运行中 || echo 未运行)"
+    ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
+    ui_kv "IPv4 / IPv6" "$(_resolved_has_ipv4 && echo 有 || echo 无) / $(_resolved_has_ipv6 && echo 有 || echo 无)"
+    ui_kv "服务商" "Cloudflare + Google（固定）"
 
-    # ---- 预览：将清掉的全部 swap ----
-    local swap_rows=() fstab_rows=()
-    local entry type
-    while IFS=$'\t' read -r entry type; do
-        [[ -n "$entry" ]] && swap_rows+=("$entry|$type")
-    done < <(_swap_list_all_swaps)
-    local n text
-    while IFS=$'\t' read -r n text; do
-        [[ -n "$n" ]] && fstab_rows+=("$n|$text")
-    done < <(_swap_list_fstab_swaps)
+    ui_section "将写入的上游 DNS（明文）"
+    local d
+    for d in $(_resolved_upstream_dns); do
+        printf '  %s%s%s\n' "$C_BCYAN" "$d" "$C_RESET"
+    done
 
-    ui_section "将关闭并移除的全部 swap（彻底切到 zram）"
-    if ((${#swap_rows[@]} == 0)); then
-        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
-    else
-        for entry in "${swap_rows[@]}"; do
-            printf '  %s-%s %s（%s）\n' "$C_RED" "$C_RESET" "${entry%%|*}" "${entry#*|}"
+    ui_section "将执行"
+    printf '  1. 写入 %s\n' "$RESOLVED_OUR_DROPIN"
+    printf '  2. 启用并启动 systemd-resolved\n'
+    printf '  3. 把 %s 指向 stub-resolv.conf\n' "${RESOLV_CONF:-/etc/resolv.conf}"
+    printf '  4. 真实查询验证，失败自动回滚\n'
+
+    if ((${#units[@]})) || ((${#pkgs[@]})); then
+        ui_section "将停止并卸载的冲突服务"
+        for u in "${units[@]}"; do
+            printf '  %s-%s %s.service\n' "$C_RED" "$C_RESET" "$u"
         done
-        printf '  %s指向普通文件的条目，文件本身也会被删除。%s\n' "$C_DIM" "$C_RESET"
+        if ((${#pkgs[@]})); then
+            printf '\n'
+            ui_section "将卸载的软件包（含连带依赖）"
+            printf '%s\n' "$removal" | sed 's/^/  /'
+        fi
     fi
-
-    ui_section "将从 $SWAP_FSTAB 移除的条目"
-    if ((${#fstab_rows[@]} == 0)); then
-        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
-    else
-        for entry in "${fstab_rows[@]}"; do
-            printf '  %s-%s 第 %s 行: %s\n' "$C_RED" "$C_RESET" "${entry%%|*}" "${entry#*|}"
-        done
-    fi
-
-    ui_section "将写入"
-    ui_kv "文件" "$SWAP_ZRAM_CONF"
-    _swap_zram_render "$size" | sed 's/^/  /'
 
     ui_section "将删除的配置（全新部署）"
-    local found=0 f
-    if [[ -e "$SWAP_ZRAM_CONF" ]]; then
-        found=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$SWAP_ZRAM_CONF"
+    local found_conf=0 cf
+    if [[ -e "$RESOLVED_CONF_FILE" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$RESOLVED_CONF_FILE"
     fi
     shopt -s nullglob
-    for f in "$SWAP_ZRAM_CONF_D"/*; do
-        [[ -f "$f" ]] || continue
-        found=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    for cf in "$RESOLVED_DROPIN_DIR"/*; do
+        [[ -f "$cf" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$cf"
     done
     shopt -u nullglob
-    # 旧版本用它写 swappiness，与我们的新文件名并存会让取值取决于排序
-    if [[ -e "$SWAP_SYSCTL_LEGACY" ]]; then
-        found=1
-        printf '  %s-%s %s（旧版本文件）\n' "$C_RED" "$C_RESET" "$SWAP_SYSCTL_LEGACY"
-    fi
-    ((found)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
-
-    ui_section "将同时设置"
-    printf '  %s*%s swappiness = %s（换出到内存盘比换出到磁盘便宜）\n' \
-        "$C_GREEN" "$C_RESET" "$SWAP_SWAPPINESS"
+    ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
 
     ui_section "不会改动"
-    printf '  %s不卸载任何软件包，不动分区表%s\n' "$C_DIM" "$C_RESET"
-    printf '  %sswap 分区只 swapoff、不删除分区本身%s\n' "$C_DIM" "$C_RESET"
-    printf '\n  %s清理期间到 zram 生效前，系统没有 swap 可用。%s\n' \
-        "$C_DIM" "$C_RESET"
+    printf '  %s不启用 DoT，只走明文 53 端口%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s%s 会改成指向 stub 的符号链接（原内容已快照）%s\n' \
+        "$C_DIM" "${RESOLV_CONF:-/etc/resolv.conf}" "$C_RESET"
+    if ((!nss_ok)); then
+        printf '\n'
+        log_warn "nsswitch.conf 的 hosts 行没有 resolve，普通程序不会走 resolved。"
+        log_info "启用后仍需把 nsswitch 的 hosts 行加上 resolve，否则查询会绕过它。"
+    fi
 
     printf '\n'
-    if ! confirm "确认配置 zram?" n; then
+    log_warn "启用后若解析失败，症状是「能 ping IP 但打不开网页」，请留意。"
+    if ! confirm "确认启用?" n; then
         log_info "已取消，未做任何修改。"
         module_end
         return 0
     fi
 
     # ---- 快照 + 看门狗 ----
-    module_begin "配置 zram · 执行"
-    if ! _swap_snapshot; then
+    module_begin "启用 systemd-resolved · 执行"
+    if ! _resolved_snapshot; then
         log_err "无法保存现场快照，为安全起见不做任何修改。"
         module_end
         return 1
     fi
-    log_ok "现场已保存到 $SWAP_STATE_DIR"
+    log_ok "现场已保存到 $RESOLVED_STATE_DIR"
 
-    if ! _swap_watchdog_arm; then
+    # 从改第一个文件起就有解析中断的风险，看门狗必须在动手前就挂上
+    if ! _resolved_watchdog_arm; then
         log_err "无法启动自动回滚看门狗，为避免失联不做任何修改。"
-        _swap_watchdog_cleanup
+        _resolved_watchdog_cleanup
         module_end
         return 1
     fi
 
-    # ---- 1. 安装 zram-generator ----
-    if ! _swap_zram_generator_present; then
-        ui_section "安装 systemd-zram-generator"
-        case "$DISTRO_FAMILY" in
-            debian|rhel) pkg_install systemd-zram-generator || true ;;
-            *) log_warn "当前发行版不支持自动安装 systemd-zram-generator。" ;;
-        esac
-        if ! _swap_zram_generator_present; then
-            log_err "安装后仍找不到 zram-generator，正在回滚..."
-            _swap_watchdog_cleanup
-            _swap_rollback
+    # ---- 1. 安装（如果需要）----
+    if ! _resolved_installed; then
+        ui_section "安装 systemd-resolved"
+        pkg_refresh >/dev/null 2>&1 || true
+        if ! pkg_install systemd-resolved; then
+            log_err "安装 systemd-resolved 失败，正在回滚..."
+            _resolved_watchdog_cleanup
+            _resolved_rollback
             module_end
             return 1
         fi
-        log_ok "已安装 systemd-zram-generator"
-    fi
-
-    # ---- 2. 清掉所有 swap ----
-    # 顺序上放在写 zram 配置之前：先腾空，再用新配置建 zram。
-    # 中途失败会由看门狗回滚，把 swapfile 与 fstab 条目补回去。
-    ui_section "清空所有 swap"
-    if ! _swap_clear_all; then
-        log_err "清理 swap 未能全部完成，正在回滚..."
-        _swap_watchdog_cleanup
-        _swap_rollback
-        module_end
-        return 1
-    fi
-    log_ok "已清空全部 swap。"
-
-    # ---- 3. 清空并写入配置 ----
-    ui_section "写入配置"
-    files_clear_dir "$SWAP_ZRAM_CONF_D" "$SWAP_ZRAM_CONF"
-    if ! _swap_write_conf; then
-        log_err "写入 $SWAP_ZRAM_CONF 失败，正在回滚..."
-        _swap_watchdog_cleanup
-        _swap_rollback
-        module_end
-        return 1
-    fi
-    log_ok "已写入 $SWAP_ZRAM_CONF"
-
-    if ! _swap_write_sysctl; then
-        log_err "写入 $SWAP_SYSCTL_CONF 失败，正在回滚..."
-        _swap_watchdog_cleanup
-        _swap_rollback
-        module_end
-        return 1
-    fi
-    # 旧版本的文件一并清掉，避免与新文件并存（快照里已备份，回滚会放回）
-    if [[ -e "$SWAP_SYSCTL_LEGACY" ]]; then
-        if rm -f "$SWAP_SYSCTL_LEGACY"; then
-            log_ok "已移除旧配置文件 $SWAP_SYSCTL_LEGACY"
-        else
-            log_warn "移除 $SWAP_SYSCTL_LEGACY 失败，请手动删除"
+        if ! _resolved_installed; then
+            log_err "安装后仍找不到 resolvectl，正在回滚..."
+            _resolved_watchdog_cleanup
+            _resolved_rollback
+            module_end
+            return 1
         fi
+        log_ok "已安装 systemd-resolved"
     fi
-    log_ok "已写入 $SWAP_SYSCTL_CONF"
 
-    # ---- 4. 生成并启用设备 ----
-    ui_section "生成 zram 设备"
-    # generator 在 daemon-reload 时运行，把配置变成 systemd-zram-setup@zram0.service
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    if ! systemctl start systemd-zram-setup@zram0.service >/dev/null 2>&1; then
-        # 设备可能已在运行，start 一个已完成的 oneshot 不算失败
-        log_debug "systemd-zram-setup@zram0.service 启动返回非零，继续验证"
+    # ---- 2. 清空原有配置，再写我们那一份 ----
+    # 全新部署语义：主配置与 drop-in 目录下的所有文件都删掉，只留
+    # $RESOLVED_OUR_DROPIN。保留主配置的话，它的 DNS= 会被 drop-in
+    # 覆盖（同名键后者胜），但其它键会继续生效，等于配置来自两处，
+    # 排查时很难判断到底以谁为准。
+    ui_section "清空并写入配置"
+    rm -f "$RESOLVED_CONF_FILE" 2>/dev/null || true
+    files_clear_dir "$RESOLVED_DROPIN_DIR"
+    log_ok "已清空 $RESOLVED_CONF_FILE 与 $RESOLVED_DROPIN_DIR"
+
+    local dns
+    dns="$(_resolved_upstream_dns | tr '\n' ' ')"
+    dns="${dns% }"
+    if ! _resolved_write_dropin "$dns"; then
+        log_err "写入 $RESOLVED_OUR_DROPIN 失败，正在回滚..."
+        _resolved_watchdog_cleanup
+        _resolved_rollback
+        module_end
+        return 1
     fi
-    sysctl --system >/dev/null 2>&1 || true
+    log_ok "已写入上游 DNS: $dns"
 
-    # ---- 5. 验证 ----
-    local why='' i
+    # ---- 3. 启用并启动 ----
+    ui_section "启动服务"
+    systemctl enable systemd-resolved >/dev/null 2>&1 || true
+    # 用 enable + restart，不用 enable --now：包安装过程可能已把服务拉起，
+    # --now 对已在跑的服务不会重启，刚写的 drop-in 就加载不进去。
+    if ! systemctl restart systemd-resolved 2>/dev/null; then
+        log_err "启动 systemd-resolved 失败，正在回滚..."
+        _resolved_watchdog_cleanup
+        _resolved_rollback
+        module_end
+        return 1
+    fi
+    log_ok "服务已启动"
+
+    # ---- 4. 切换 resolv.conf ----
+    # 先确认 stub 文件真的生成了再切链接，否则会得到一个悬空链接，
+    # 所有 DNS 查询瞬间失败。
+    local i
     for ((i = 0; i < 20; i++)); do
-        if why="$(_swap_verify)"; then break; fi
+        [[ -s "$RESOLVED_STUB" ]] && break
         sleep 0.5
     done
-
-    if ! _swap_verify >/dev/null 2>&1; then
-        log_err "验证未通过（$why），正在回滚..."
-        log_info "排查: systemctl status systemd-zram-setup@zram0.service"
-        log_info "      zramctl"
-        _swap_watchdog_cleanup
-        _swap_rollback
+    if [[ ! -s "$RESOLVED_STUB" ]]; then
+        log_err "没有生成 $RESOLVED_STUB，正在回滚..."
+        _resolved_watchdog_cleanup
+        _resolved_rollback
         module_end
         return 1
     fi
-    log_ok "zram 已生效。"
 
-    ui_section "当前状态"
-    _swap_show_table
+    ui_section "切换 resolv.conf"
+    if ! _resolved_link_resolv "$RESOLVED_STUB"; then
+        log_err "写入 ${RESOLV_CONF:-/etc/resolv.conf} 失败，正在回滚..."
+        _resolved_watchdog_cleanup
+        _resolved_rollback
+        module_end
+        return 1
+    fi
+    log_ok "已指向 $RESOLVED_STUB"
 
-    # ---- 6. 确认 ----
-    ui_section "确认"
+    # ---- 5. 验证 ----
+    ui_section "验证解析"
+    local why=''
+    if ! why="$(_resolved_verify)"; then
+        log_err "验证未通过（$why），正在回滚..."
+        _resolved_watchdog_cleanup
+        _resolved_rollback
+        module_end
+        return 1
+    fi
+    log_ok "解析正常，systemd-resolved 已接管。"
+
+    # ---- 6. 卸载冲突服务 ----
+    if ((${#units[@]})) || ((${#pkgs[@]})); then
+        ui_section "移除冲突服务"
+        for u in "${units[@]}"; do
+            if systemctl stop "$u.service" >/dev/null 2>&1; then
+                log_ok "已停止 $u"
+            fi
+            systemctl disable "$u.service" >/dev/null 2>&1 || true
+        done
+        if ((${#pkgs[@]})); then
+            case "$DISTRO_FAMILY" in
+                debian)
+                    DEBIAN_FRONTEND=noninteractive apt-get remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
+                        || { log_err "卸载失败，正在回滚..."; _resolved_watchdog_cleanup; _resolved_rollback; module_end; return 1; }
+                    ;;
+                rhel)
+                    dnf remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
+                        || { log_err "卸载失败，正在回滚..."; _resolved_watchdog_cleanup; _resolved_rollback; module_end; return 1; }
+                    ;;
+                *)
+                    log_warn "当前发行版不支持自动卸载，请手动移除: ${pkgs[*]}"
+                    ;;
+            esac
+            log_ok "已卸载: ${pkgs[*]}"
+        fi
+
+        # 卸载可能把刚验证过的解析链路弄坏，必须再验一次
+        local post=''
+        if ! post="$(_resolved_verify)"; then
+            log_err "卸载冲突服务后验证失败（$post），正在回滚..."
+            _resolved_watchdog_cleanup
+            _resolved_rollback
+            module_end
+            return 1
+        fi
+        log_ok "卸载后复验通过。"
+    fi
+
+    # ---- 7. 确认 ----
+    ui_section "确认解析"
     printf '\n'
-    log_warn "请确认: free -h / zramctl 输出正常。"
-    log_warn "若 ${SWAP_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚。"
+    log_warn "请立刻在另一个窗口测试: getent hosts example.com / 打开网页。"
+    log_warn "若 ${RESOLVED_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚。"
     printf '\n'
-    if confirm "swap 是否正常？" y; then
-        _swap_watchdog_confirm
-        _swap_watchdog_cleanup
+    if confirm "解析是否正常？" y; then
+        _resolved_watchdog_confirm
+        _resolved_watchdog_cleanup
         log_ok "已确认，看门狗已撤销。"
     else
         log_info "正在立即回滚（不等看门狗）..."
-        _swap_watchdog_cleanup
-        _swap_rollback
+        _resolved_watchdog_cleanup
+        _resolved_rollback
         module_end
         return 1
     fi
 
-    local sw
-    sw="$(sysctl -n vm.swappiness 2>/dev/null)"
-    if [[ "$sw" == "$SWAP_SWAPPINESS" ]]; then
-        log_ok "vm.swappiness = $sw"
-    else
-        log_warn "vm.swappiness 实际是 ${sw:-未知}，不是 $SWAP_SWAPPINESS —— 有更高优先级的配置盖住了它。"
-        log_info "排查: sysctl -n vm.swappiness; grep -rn swappiness /etc/sysctl.conf /etc/sysctl.d/"
+    ui_section "完成"
+    ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
+    ui_kv "上游 DNS" "$(_resolved_upstream_dns | tr '\n' ' ' | sed 's/ *$//')"
+    ui_kv "传输方式" "明文 53（未启用 DoT）"
+    if ! _resolved_nss_ok; then
+        printf '\n'
+        log_warn "nsswitch.conf 里没有 resolve，普通程序仍不会使用 systemd-resolved。"
+        log_info "请手动在 /etc/nsswitch.conf 的 hosts 行加入 resolve。"
     fi
-
+    ui_kv "清除本工具配置" "rm -f $RESOLVED_OUR_DROPIN"
     module_end
 }
 
-
-menu_swap() {
+menu_resolved() {
     local items=(
         "状态查看"
-        "配置 zram"
+        "启用 systemd-resolved"
     )
-    local fns=(swap_status swap_zram_enable)
-    run_submenu "Swap 管理" items fns
+    local fns=(resolved_status resolved_enable)
+    run_submenu "systemd-resolved" items fns
 }
 
-register_module "swap" "交换空间" "menu_swap" "zram"
+register_module "resolved" "DNS 解析" "menu_resolved" "启用 systemd-resolved"
 
 
 # ════════════════════════════════════════════════════════════
@@ -4800,1285 +5415,371 @@ register_module "time" "时间与时区" "menu_time" "时区设置 / NTP 自动�
 
 
 # ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/07-networkd.sh
+#  ↓↓↓ 内联自 modules/07-swap.sh
 # ════════════════════════════════════════════════════════════
 # ============================================================
-# 模块: systemd-networkd
-# id: networkd
+# 模块: Swap 管理（zram）
+# id: swap
 #
-# 把系统从其它网络管理器（NetworkManager / ifupdown / dhcpcd /
-# connman / wicked / netctl）迁移到 systemd-networkd。
+# 用 systemd-zram-generator 管理压缩内存盘作为 swap。
 #
-# 安全性分三层：
-#   1. 迁移前从「当前运行状态」生成等价配置（地址、网关、路由、DNS、
-#      MTU、DHCP 与否），已由 networkd 管理的链路原样保留，不重写。
-#   2. 先启动 networkd 并验证连通，再去动冲突服务与软件包 ——
-#      顺序颠倒的话，中间会有一个完全没有网络管理器的空窗。
-#   3. 全程挂看门狗：限时内没确认网络正常，自动回滚到原管理器。
-#      即使 SSH 直接断掉、连键盘都够不着，也能自愈。
-# ============================================================
-
-NETD_NETWORK_DIR="${NETD_NETWORK_DIR:-/etc/systemd/network}"
-NETD_STATE_DIR="${NETD_STATE_DIR:-/run/vansour-netd}"
-NETD_WATCHDOG_UNIT="${NETD_WATCHDOG_UNIT:-vansour-netd-rollback}"
-NETD_WATCHDOG_DELAY="${NETD_WATCHDOG_DELAY:-120}" # 未确认则多久后回滚（秒）
-
-# 冲突管理器：单元名 -> 软件包（Debian / RHEL 各一份）
-NETD_CONFLICT_UNITS=(NetworkManager networking dhcpcd connman wicked netctl)
-NETD_CONFLICT_PKGS_DEB=(network-manager ifupdown dhcpcd dhcpcd5 dhcpcd-base connman wicked wicked-service netctl)
-NETD_CONFLICT_PKGS_RHEL=(NetworkManager dhcp-client connman wicked netctl)
-
-# 这些包一旦被卸载会直接把机器搞坏（比如 systemd 本身提供 networkd），
-# 卸载预览里出现任何一个就整体中止。
-NETD_PURGE_FORBIDDEN=(systemd openssh-server linux-image grub initramfs-tools e2fsprogs)
-
-# ============================================================
-# 探测
-# ============================================================
-_netd_have_networkd() {
-    have_cmd networkctl && [[ -x /usr/lib/systemd/systemd-networkd ]]
-}
-
-_netd_active() {
-    have_cmd systemctl && systemctl is-active --quiet systemd-networkd 2>/dev/null
-}
-
-# 物理网卡（有 device 链接的那些）。lo、docker0、veth、br-* 都没有，
-# 天然被排除 —— 它们的地址不该由本模块固化进配置文件。
-_netd_phys_links() {
-    local d dev
-    for d in /sys/class/net/*; do
-        [[ -e "$d" ]] || continue
-        dev="$(basename "$d")"
-        [[ "$dev" == "lo" ]] && continue
-        [[ -e "$d/device" ]] || continue
-        printf '%s\n' "$dev"
-    done
-}
-
-_netd_is_wireless() {
-    local d="/sys/class/net/$1"
-    [[ -d "$d/wireless" || -d "$d/phy80211" ]]
-}
-
-_netd_mtu() {
-    local m
-    m="$(cat "/sys/class/net/$1/mtu" 2>/dev/null)"
-    [[ "$m" =~ ^[0-9]+$ ]] && printf '%s' "$m"
-}
-
-_netd_addrs4() {
-    ip -o -4 addr show dev "$1" scope global 2>/dev/null | awk '{ print $4 }'
-}
-
-_netd_addrs6() {
-    ip -o -6 addr show dev "$1" scope global 2>/dev/null | awk '{ print $4 }'
-}
-
-# 默认网关。ip -o 输出形如
-#   default via 1.2.3.4 dev eth0 proto static
-_netd_gateways() {
-    local fam="$1" dev="$2"
-    ip -o -"$fam" route show default dev "$dev" 2>/dev/null \
-        | awk '{ for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1) }' \
-        | awk '!seen[$0]++'
-}
-
-# 除默认路由和地址自动生成的 on-link 路由之外的静态路由。
-# 只收带 via 的：没有网关的那些是内核按地址生成的，写进配置反而会重复。
-_netd_extra_routes() {
-    local fam="$1" dev="$2"
-    ip -o -"$fam" route show dev "$dev" proto static 2>/dev/null \
-        | grep -v '^default ' \
-        | grep ' via ' \
-        | sed 's/[[:space:]]*$//'
-}
-
-# ------------------------------------------------------------
-# 判断某条链路当前是 DHCP 还是静态
+# 为什么是 zram 而不是 swapfile：
+#   zram 把换出的页压缩后留在内存里，不碰磁盘。同样的换出量，
+#   磁盘 I/O 变成 CPU 压缩解压，机械盘和慢速云盘上差距尤其明显。
+#   代价是换出内容不可持久、压缩比取决于数据本身（通常 2:1 ~ 3:1）。
 #
-# 依次看：路由协议标记（最直接）、networkd/NM/dhclient 的租约、
-# 各管理器自己的配置。全都没有就按静态处理 —— 静态会原样复刻当前
-# 地址，即使它本来是 DHCP 租来的，迁移后也不会换 IP。
-# ------------------------------------------------------------
-_netd_dhcp_mode() {
-    local dev="$1" idx f
+# 本模块做三件事：
+#   1. 删掉系统上所有 swap（文件、分区、fstab 条目），彻底切到 zram
+#   2. 写 /etc/systemd/zram-generator.conf，大小 = 内存 MB − 1
+#   3. 应用后验证 /dev/zram0 真的出现并挂成了 swap
+#
+# 「配置 zram」是一步到位的：先清空所有 swap 再建 zram，不保留
+# swapfile。清理范围是 /proc/swaps 里的全部条目加 fstab 里的 swap 行，
+# 逐个在预览里列出来 —— 仍然是明确识别的目标，不做无差别清空。
+#
+# 配置按「全新部署」语义：主配置文件与 conf.d 下的文件整份替换，
+# 写入前做快照，失败自动回滚。
+# ============================================================
 
-    # 1) 路由里带 proto dhcp，说明地址是 DHCP 分配的
-    if ip -o -4 route show dev "$dev" 2>/dev/null | grep -q ' proto dhcp' \
-       || ip -o -6 route show dev "$dev" 2>/dev/null | grep -q ' proto dhcp'; then
-        printf 'dhcp'
-        return
-    fi
+SWAP_ZRAM_CONF="${SWAP_ZRAM_CONF:-/etc/systemd/zram-generator.conf}"
+SWAP_ZRAM_CONF_D="${SWAP_ZRAM_CONF_D:-/etc/systemd/zram-generator.conf.d}"
+SWAP_STATE_DIR="${SWAP_STATE_DIR:-/run/vansour-swap}"
+SWAP_WATCHDOG_UNIT="${SWAP_WATCHDOG_UNIT:-vansour-swap-rollback}"
+SWAP_WATCHDOG_DELAY="${SWAP_WATCHDOG_DELAY:-120}"
+SWAP_SYSCTL_CONF="${SWAP_SYSCTL_CONF:-/etc/sysctl.d/99-vansour-swap.conf}"
+# 旧版本写的同一个文件，启用时顺手清掉 —— 两份并存时后加载的那份赢，
+# 留着会让 swappiness 的实际取值取决于文件名排序。
+SWAP_SYSCTL_LEGACY="${SWAP_SYSCTL_LEGACY:-/etc/sysctl.d/99-linux-toolkit-swap.conf}"
+SWAP_SWAPPINESS="${SWAP_SWAPPINESS:-100}"
+SWAP_FSTAB="${SWAP_FSTAB:-/etc/fstab}"
+SWAP_FILE="${SWAP_FILE:-/swapfile}"
 
-    # 2) networkd 自己的租约
-    idx="$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)"
-    if [[ -n "$idx" ]] && grep -qs '^ADDRESS=' "/run/systemd/netif/leases/$idx"; then
-        printf 'dhcp'
-        return
-    fi
-
-    # 3) NetworkManager keyfile：看 [ipv4] 段的 method=
-    for f in /etc/NetworkManager/system-connections/*.nmconnection; do
-        [[ -f "$f" ]] || continue
-        grep -qE "^interface-name=$dev$" "$f" 2>/dev/null || continue
-        if awk '/^\[ipv4\]/ { s = 1; next } /^\[/ { s = 0 } s && /^method=auto/ { f = 1 } END { exit !f }' "$f"; then
-            printf 'dhcp'
-            return
-        fi
-    done
-
-    # 4) ifupdown：iface eth0 inet dhcp
-    if [[ -r /etc/network/interfaces ]]; then
-        if awk -v d="$dev" '$1 == "iface" && $2 == d && $4 == "dhcp" { f = 1 } END { exit !f }' \
-             /etc/network/interfaces; then
-            printf 'dhcp'
-            return
-        fi
-    fi
-
-    # 5) dhclient 租约
-    if grep -qs "interface \"$dev\"" /var/lib/dhcp/dhclient*.leases /var/lib/dhcp/dhclient.leases 2>/dev/null; then
-        printf 'dhcp'
-        return
-    fi
-
-    printf 'static'
-}
-
-# 该链路是否已由 networkd 接管（有生效的 Network File）。
-_netd_managed_file() {
-    _netd_active || return 1
-    networkctl status "$1" --no-pager 2>/dev/null \
-        | awk -F': ' '/Network File:/ { print $2; exit }'
-}
-
-# ------------------------------------------------------------
-# 渲染 .network。只写与当前状态等价的配置。
-#   $1 链路名  $2 模式(static|dhcp)  $3 v4 地址  $4 v6 地址
-#   $5 网关  $6 DNS  $7 额外路由  $8 MTU
-# ------------------------------------------------------------
-_netd_render() {
-    local dev="$1" mode="$2" v4="$3" v6="$4" gws="$5" routes="$6" mtu="$7"
-    local a g r m d accept_ra=0
-
-    printf '# 由 Linux 一键配置脚本生成（启用 systemd-networkd）\n'
-    printf '# 迁移前状态：%s\n\n' "$([[ "$mode" == dhcp ]] && echo 'DHCP' || echo '静态地址')"
-    printf '[Match]\nName=%s\n\n' "$dev"
-    printf '[Network]\n'
-
-    if [[ "$mode" == "dhcp" ]]; then
-        printf 'DHCP=ipv4\n'
-        # 不采用 DHCP 服务器下发的 DNS：它是链路级设置，会盖掉
-        # systemd-resolved 模块写的全局上游。DNS 统一归那个模块管。
-        printf 'UseDNS=no\n'
-        # 原本有全局 IPv6 地址就保留 RA，否则不主动引入 IPv6。
-        # RA 下发的 DNS 同样是链路级设置，一并关掉，理由同 UseDNS=no。
-        if [[ -n "${v6// /}" ]]; then
-            printf 'IPv6AcceptRA=yes\n'
-            accept_ra=1
-        else
-            printf 'IPv6AcceptRA=no\n'
-        fi
-    else
-        for a in $v4 $v6; do
-            printf 'Address=%s\n' "$a"
-        done
-        for g in $gws; do
-            printf 'Gateway=%s\n' "$g"
-        done
-        # 不写 DNS=：.network 里的 DNS 是链路级设置，优先级高于
-        # resolved.conf.d 里的全局设置。写了它，后跑的 systemd-resolved
-        # 模块就覆盖不掉这里的上游，两台模块都能决定 DNS、且以本文件为准。
-        # DNS 统一归 systemd-resolved 模块管。
-        printf 'DHCP=no\n'
-        # 静态就是静态：关掉 RA，免得路由器再塞进来一个当前不存在的地址
-        printf 'IPv6AcceptRA=no\n'
-    fi
-
-    # systemd 257 起才有；更老的版本会忽略并在日志里告警，
-    # 但那条告警本身无害。它保证 networkd 启动时不清理现有地址，
-    # 即使生成的配置漏了什么，连接也不会当场断掉。
-    printf 'KeepConfiguration=yes\n'
-
-    if [[ -n "$mtu" && "$mtu" != "1500" ]]; then
-        printf '\n[Link]\nMTUBytes=%s\n' "$mtu"
-    fi
-
-    if [[ -n "${routes// /}" ]]; then
-        printf '\n# 原有静态路由\n'
-        local -a f
-        local i dest gw
-        while IFS= read -r r; do
-            [[ -n "$r" ]] || continue
-            # 形如：1.2.3.0/24 via 10.0.0.1 proto static
-            read -ra f <<<"$r"
-            ((${#f[@]} >= 3)) || continue
-            dest="${f[0]}"
-            gw=''
-            for (( i=1; i<${#f[@]}; i++ )); do
-                [[ "${f[i]}" == "via" ]] && { gw="${f[i + 1]:-}"; break; }
-            done
-            [[ -n "$dest" && -n "$gw" ]] || continue
-            printf '\n[Route]\nDestination=%s\nGateway=%s\n' "$dest" "$gw"
-        done <<<"$routes"
-    fi
-
-    # 段必须放在最后：KeepConfiguration= 属于 [Network]，写在段后会被
-    # 归到新段里，静默失效。
-    if ((accept_ra)); then
-        printf '\n[IPv6AcceptRA]\nUseDNS=no\n'
-    fi
-}
+# swappiness：系统上只剩 zram 时，换出到内存盘比换出到磁盘便宜，
+# 宁可多换出一些，把页缓存留给磁盘读。
 
 # ============================================================
-# 冲突探测
+# 取数
 # ============================================================
-# 当前存在的、会与 networkd 抢网卡的单元。用 FragmentPath 判断「装没装」，
-# 不能用 is-enabled —— 没启用的管理器照样会在被依赖时拉起。
-_netd_conflict_units() {
-    local u p
-    for u in "${NETD_CONFLICT_UNITS[@]}"; do
-        p="$(systemctl show -p FragmentPath "$u.service" 2>/dev/null | cut -d= -f2-)"
-        [[ -n "$p" ]] && printf '%s\n' "$u"
-    done
+_swap_mem_mb() {
+    local kb
+    kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null)"
+    [[ "$kb" =~ ^[0-9]+$ ]] && ((kb >= 2048)) || return 1
+    printf '%s' "$((kb / 1024))"
 }
 
-# 冲突单元对应的软件包（按本机包管理器能认的名字）。
-_netd_conflict_pkgs() {
-    local list_name="NETD_CONFLICT_PKGS_DEB"
+# zram 大小 = 内存 MB − 1。
+# 减 1 是为了让 zram 的设备容量略小于物理内存，避免内核在极端压力下
+# 把「可换出的空间」算成与内存等量而失去余量。
+_swap_zram_size_mb() {
+    local mem
+    mem="$(_swap_mem_mb)" || return 1
+    ((mem > 64)) || mem=65
+    printf '%s' "$((mem - 1))"
+}
+
+_swap_human_mb() {
+    awk -v m="${1:-0}" 'BEGIN{
+        if      (m >= 1048576) printf "%.1f TB", m / 1048576;
+        else if (m >= 1024)    printf "%.1f GB", m / 1024;
+        else                   printf "%d MB", m;
+    }'
+}
+
+_swap_human_kb() {
+    awk -v k="${1:-0}" 'BEGIN{
+        if      (k >= 1048576) printf "%.1f GB", k / 1048576;
+        else if (k >= 1024)    printf "%.0f MB", k / 1024;
+        else                   printf "%.0f KB", k;
+    }'
+}
+
+# /proc/swaps 里文件形式的 swap（排除分区与 zram）
+_swap_active_files() {
+    awk 'NR > 1 && $1 ~ /^\// && $1 !~ /^\/dev\// { print $1 }' /proc/swaps 2>/dev/null
+}
+
+_swap_active_all() {
+    awk 'NR > 1 { print $1 }' /proc/swaps 2>/dev/null
+}
+
+_swap_is_active() {
+    local path="$1"
+    awk -v p="$path" 'NR > 1 && $1 == p { f = 1 } END { exit !f }' /proc/swaps 2>/dev/null
+}
+
+# ------------------------------------------------------------
+# zram 探测
+# ------------------------------------------------------------
+_swap_zram_pkg_installed() {
     case "$DISTRO_FAMILY" in
-        debian) list_name="NETD_CONFLICT_PKGS_DEB" ;;
-        rhel)   list_name="NETD_CONFLICT_PKGS_RHEL" ;;
-        *)      printf ''; return 0 ;;
-    esac
-    local -n _pkgs="$list_name"
-    local p
-    for p in "${_pkgs[@]}"; do
-        _netd_pkg_installed "$p" && printf '%s\n' "$p"
-    done
-}
-
-_netd_pkg_installed() {
-    case "$DISTRO_FAMILY" in
-        debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed' ;;
-        rhel)   rpm -q "$1" >/dev/null 2>&1 ;;
+        debian) dpkg-query -W -f='${Status}' systemd-zram-generator 2>/dev/null | grep -q 'install ok installed' ;;
+        rhel)   rpm -q systemd-zram-generator >/dev/null 2>&1 ;;
         *)      return 1 ;;
     esac
 }
 
-# 卸载模拟：把连带会被删掉的包列出来，供预览与安全闸使用。
-_netd_remove_simulate() {
-    (($#)) || return 0
-    case "$DISTRO_FAMILY" in
-        debian)
-            # REMOVED 段的内容可能折成多行；遇到统计行或空行即结束。
-            # 每行按词拆开逐个输出，调用方不用再管换行与对齐。
-            DEBIAN_FRONTEND=noninteractive apt-get remove -s -- "$@" 2>/dev/null \
-                | awk '
-                    /^The following packages will be REMOVED:/ { s = 1; next }
-                    !s { next }
-                    /^[0-9]+ upgraded/ || /^$/ { exit }
-                    {
-                        for (i = 1; i <= NF; i++) print $i
-                    }
-                '
-            ;;
-        rhel)
-            # dnf 的模拟输出格式不稳定，交给上层只显示目标包
-            printf '%s\n' "$@"
-            ;;
-        *)  printf '%s\n' "$@" ;;
-    esac
+_swap_zram_generator_present() {
+    [[ -x /usr/lib/systemd/system-generators/zram-generator ]]
 }
 
-# 卸载预览里出现关键包就拒绝执行。比「先卸了再说」安全得多。
-_netd_purge_guard() {
-    local removal="$1" line bad tok
-    # 按包名逐个精确比对，不做子串匹配 —— "systemd" 会误伤
-    # systemd-timesyncd / systemd-resolved 这类本该允许的包。
-    # 前缀匹配只认「包名」或「包名:架构」「包名-版本」这几种形式。
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        for tok in $line; do
-            tok="${tok%%:*}"
-            for bad in "${NETD_PURGE_FORBIDDEN[@]}"; do
-                if [[ "$tok" == "$bad" || "$tok" == "$bad"-* ]]; then
-                    printf '%s' "$tok"
-                    return 1
-                fi
-            done
-        done
-    done <<<"$removal"
-    return 0
+# 当前生效的 zram swap 设备（/dev/zramN）
+_swap_zram_devices() {
+    awk 'NR > 1 && $1 ~ /^\/dev\/zram/ { print $1 }' /proc/swaps 2>/dev/null
 }
 
-# ============================================================
-# 现场快照 / 回滚
+_swap_zram_sysfs() {
+    local dev="${1##*/}"
+    [[ -r "/sys/block/$dev/disksize" ]] || return 1
+    local bytes
+    bytes="$(cat "/sys/block/$dev/disksize" 2>/dev/null)"
+    [[ "$bytes" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$((bytes / 1048576))"
+}
+
+# fstab 里指向该文件的条目
+_swap_fstab_lines() {
+    local path="$1"
+    [[ -r "$SWAP_FSTAB" ]] || return 0
+    awk -v p="$path" '$1 == p && $3 == "swap" { printf "%d\t%s\n", NR, $0 }' "$SWAP_FSTAB"
+}
+
+# 清掉系统上所有 swap，一个不留。
+#   swapoff 全部条目（含分区、zram、旧 swapfile）
+#   fstab 里所有 swap 行一并移除（第三字段为 swap 的行）
+#   /proc/swaps 里指向普通文件的条目，文件本身也删掉
 #
-# 快照落盘（$NETD_STATE_DIR）而不是只存内存：看门狗是独立进程，
-# 它要能自己读到现场并回滚，不能依赖本进程还活着。
-# ============================================================
-_netd_snapshot() {
-    local dir="$NETD_STATE_DIR"
-    rm -rf "$dir"
-    mkdir -p "$dir/network" "$dir/units" || return 1
+# 回滚所需的 fstab 原文由调用方在动手前快照，这里只管清干净。
+_swap_clear_all() {
+    local entry type fail=0
 
-    # 1) networkd 配置目录整体复制（含我们稍后要生成的文件）
-    cp -a "$NETD_NETWORK_DIR/." "$dir/network/" 2>/dev/null || true
-
-    # 2) 冲突单元的启用状态：enabled / disabled / masked
-    local u state
-    : >"$dir/units/state"
-    for u in "${NETD_CONFLICT_UNITS[@]}"; do
-        state="$(systemctl is-enabled "$u.service" 2>/dev/null || true)"
-        printf '%s %s\n' "$u" "${state:-disabled}" >>"$dir/units/state"
-    done
-
-    # 3) 软件包清单（回滚时据此重装）
-    local pkg
-    : >"$dir/packages"
-    while IFS= read -r pkg; do
-        [[ -n "$pkg" ]] || continue
-        case "$DISTRO_FAMILY" in
-            debian) dpkg-query -W -f='${Package}=${Version}\n' "$pkg" 2>/dev/null ;;
-            rhel)   rpm -q --qf '%{NAME}=%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null ;;
-        esac
-    done < <(_netd_snapshot_pkgs)
-
-    # 4) networkd 原本是否在跑。_netd_active 用的是 --quiet，本身无输出，
-    # 但还是显式判断一次更直白，免得哪天它开始打印别的东西把标记弄脏。
-    if _netd_active; then
-        printf '1\n' >"$dir/networkd_was_active"
-    else
-        printf '0\n' >"$dir/networkd_was_active"
-    fi
-    return 0
-}
-
-# 快照要记的包 = 冲突包 + 它们依赖的、可能被连带卸载的包。
-# 直接把模拟卸载结果一并记下来，回滚时按原版本装回去。
-_netd_snapshot_pkgs() {
-    local pkgs=() p
-    while IFS= read -r p; do
-        [[ -n "$p" ]] && pkgs+=("$p")
-    done < <(_netd_conflict_pkgs)
-    ((${#pkgs[@]})) || return 0
-
-    printf '%s\n' "${pkgs[@]}"
-    _netd_remove_simulate "${pkgs[@]}" \
-        | sed 's/[*[:space:]]//g' \
-        | grep -v '^$' \
-        | grep -vxF -f <(printf '%s\n' "${pkgs[@]}")
-}
-
-# 回滚：还原本地配置、恢复单元启用状态、重装被卸载的包、重启原管理器。
-# 每一步都尽力而为，任何一步失败都继续往下走 —— 半途放弃更糟。
-_netd_rollback() {
-    local dir="$NETD_STATE_DIR" u state
-
-    if [[ ! -d "$dir" ]]; then
-        log_warn "找不到现场快照 $dir，无法自动回滚。"
-        return 1
-    fi
-
-    log_info "正在回滚到迁移前的状态..."
-
-    # 1) 配置目录还原：只清内容，不重建目录本身 —— 目录的属主与权限
-    # 可能被管理员改过，rm -rf 再 mkdir 会把它们重置成 0755 root。
-    mkdir -p "$NETD_NETWORK_DIR"
-    find "$NETD_NETWORK_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-    cp -a "$dir/network/." "$NETD_NETWORK_DIR/" 2>/dev/null || true
-
-    # 2) 重装软件包（在恢复单元状态之前，否则 start 会找不到单元）
-    local specs=() names=() spec
-    while IFS= read -r spec; do
-        [[ -n "$spec" ]] || continue
-        specs+=("$spec")
-        names+=("${spec%%=*}")
-    done <"$dir/packages" 2>/dev/null
-    if ((${#specs[@]})); then
-        log_info "重新安装 ${#specs[@]} 个软件包..."
-        case "$DISTRO_FAMILY" in
-            debian)
-                # 每个 spec 必须各占一个参数（pkg=版本 形式）。拼成一个字符串
-                # 会被 apt 当成一个不存在的包名。
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
-                    -- "${specs[@]}" >/dev/null 2>&1 \
-                    || log_warn "重装软件包失败，请手动执行: apt-get install ${names[*]}"
-                ;;
-            rhel)
-                dnf install -y -- "${names[@]}" >/dev/null 2>&1 \
-                    || log_warn "重装软件包失败，请手动执行: dnf install ${names[*]}"
-                ;;
-        esac
-    fi
-
-    # 3) 恢复单元启用状态。not-found 表示原本就没装这个单元，
-    # 既不能 enable 也不必 disable —— 在还没有该单元时操作会污染
-    # /etc/systemd/system 下的软链，直接跳过。
-    while read -r u state; do
-        [[ -n "$u" ]] || continue
-        [[ "$state" == "not-found" ]] && continue
-        systemctl unmask "$u.service" >/dev/null 2>&1 || true
-        case "$state" in
-            enabled)  systemctl enable "$u.service" >/dev/null 2>&1 || true ;;
-            masked)   systemctl mask "$u.service" >/dev/null 2>&1 || true ;;
-            *)        systemctl disable "$u.service" >/dev/null 2>&1 || true ;;
-        esac
-    done <"$dir/units/state" 2>/dev/null
-
-    # 4) 该起来的管理器重新起来
-    if [[ -f "$dir/networkd_was_active" ]] && [[ "$(cat "$dir/networkd_was_active")" == "0" ]]; then
-        systemctl disable --now systemd-networkd >/dev/null 2>&1 || true
-        systemctl disable --now systemd-networkd.socket >/dev/null 2>&1 || true
-    fi
-    # 每个单元的状态要逐行重新读，不能复用上一轮循环留下的 $state
-    local us rest
-    while IFS=' ' read -r us rest; do
-        [[ -n "$us" ]] || continue
-        [[ "$rest" == "enabled" ]] || continue
-        systemctl start "$us.service" >/dev/null 2>&1 || true
-    done <"$dir/units/state" 2>/dev/null
-
-    _netd_apply_resolv_hint
-    rm -rf "$dir"
-    log_ok "回滚完成。"
-    return 0
-}
-
-# 回滚后如果原管理器是 NetworkManager，resolv.conf 可能还指向 resolved stub。
-# 这里只提示，不擅自改 —— 空手改 DNS 链路本身就是断网风险。
-_netd_apply_resolv_hint() {
-    local resolv="${RESOLV_CONF:-/etc/resolv.conf}"
-    if _netd_active && [[ -L "$resolv" ]] \
-       && [[ "$(readlink -f "$resolv" 2>/dev/null)" == */systemd/resolve/* ]]; then
-        log_info "resolv.conf 当前指向 systemd-resolved 的 stub（未改动）。"
-    fi
-    return 0
-}
-
-# ============================================================
-# 看门狗
-#
-# 独立 systemd 单元，$NETD_WATCHDOG_DELAY 秒后检查确认标记；
-# 标记不存在就调回滚脚本。这样即使 SSH 断了、用户没法确认，
-# 也会自动恢复网络。
-# ============================================================
-_netd_watchdog_arm() {
-    local script="$NETD_STATE_DIR/rollback.sh"
-    mkdir -p "$NETD_STATE_DIR" || return 1
-
-    # 回滚脚本自带现场，不依赖当前进程的变量
-    cat >"$script" <<EOF
-#!/usr/bin/env bash
-set -uo pipefail
-LOG_FILE=/var/log/linux-toolkit.log
-EOF
-    # 把回滚所需函数与快照路径带进去。
-    # have_cmd 在 core.sh 里，必须一起带上 —— 少它的结果是
-    # 回滚脚本跑到 _netd_active 就报 command not found。
-    {
-        declare -f have_cmd log_info log_warn log_ok log_err log_debug \
-                    _netd_active _netd_rollback _netd_apply_resolv_hint \
-                    _ts _log_write _log_rotate
-        # 脚本带 set -u，任何被引用但没定义的变量都会让它当场退出 ——
-        # 回滚脚本崩掉等于保护彻底失效，所以这里逐个给出确定的值。
-        printf 'NETD_STATE_DIR=%q\n' "$NETD_STATE_DIR"
-        printf 'NETD_NETWORK_DIR=%q\n' "$NETD_NETWORK_DIR"
-        printf 'RESOLV_CONF=%q\n' "${RESOLV_CONF:-/etc/resolv.conf}"
-        printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
-        printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
-            "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
-        printf 'LOG_LEVEL=%q LOG_MAX_BYTES=%q LOG_FILE=%q\n' \
-            "${LOG_LEVEL:-info}" "${LOG_MAX_BYTES:-1048576}" "${LOG_FILE:-/var/log/linux-toolkit.log}"
-        printf '\n'
-        printf 'if [[ -e %q ]]; then\n' "$NETD_STATE_DIR/confirmed"
-        printf '  echo "已确认网络正常，跳过回滚"\n'
-        printf 'else\n'
-        printf '  echo "未在时限内确认，开始自动回滚"\n'
-        printf '  _netd_rollback\n'
-        printf 'fi\n'
-        printf 'rm -rf %q\n' "$NETD_STATE_DIR"
-    } >>"$script"
-    chmod +x "$script" || return 1
-
-    have_cmd systemctl || return 1
-    # --on-active 会建一个 .timer + 到点才启动的 .service；
-    # 两者都可能残留，先清一遍再建，避免 "unit already exists"。
-    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
-        >/dev/null 2>&1 || true
-    # --on-active 用的是 monotonic 计时器，不受系统时间调整影响
-    systemd-run --unit="$NETD_WATCHDOG_UNIT" --on-active="$NETD_WATCHDOG_DELAY" \
-        --description="networkd 迁移看门狗（超时自动回滚）" \
-        /bin/bash "$script" >/dev/null 2>&1 || {
-        log_warn "无法启动看门狗（systemd-run 失败）。"
-        log_warn "请注意：接下来若断线，将无法自动恢复。"
-        return 1
-    }
-    log_ok "看门狗已启动：${NETD_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
-    return 0
-}
-
-_netd_watchdog_confirm() {
-    mkdir -p "$NETD_STATE_DIR" && : >"$NETD_STATE_DIR/confirmed" || return 1
-    # 先写标记再停 timer：万一这两步之间到点了，脚本读到标记也会跳过回滚
-    systemctl stop "$NETD_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl stop "$NETD_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
-        >/dev/null 2>&1 || true
-    return 0
-}
-
-_netd_watchdog_cleanup() {
-    systemctl stop "$NETD_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl stop "$NETD_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
-        >/dev/null 2>&1 || true
-    rm -rf "$NETD_STATE_DIR"
-    return 0
-}
-
-# ============================================================
-# 验证：地址、网关、连通性
-# ============================================================
-# 导出「迁移前应该有的样子」，供切换后逐项比对。
-_netd_expect_export() {
-    local dir="$NETD_STATE_DIR"
-    : >"$dir/expect"
-    local dev v4 v6 gw4 gw6
-    while IFS= read -r dev; do
-        [[ -n "$dev" ]] || continue
-        v4="$(_netd_addrs4 "$dev" | tr '\n' ' ')"
-        v6="$(_netd_addrs6 "$dev" | tr '\n' ' ')"
-        gw4="$(_netd_gateways 4 "$dev" | tr '\n' ' ')"
-        gw6="$(_netd_gateways 6 "$dev" | tr '\n' ' ')"
-        printf '%s|%s|%s|%s|%s\n' "$dev" "${v4% }" "${v6% }" "${gw4% }" "${gw6% }" >>"$dir/expect"
-    done < <(_netd_phys_links)
-    return 0
-}
-
-# 比对当前状态与期望值。输出第一处不一致；全部一致返回 0。
-_netd_verify() {
-    local dir="$NETD_STATE_DIR" dev e4 e6 eg4 eg6
-    local a
-
-    _netd_active || { printf 'systemd-networkd 没有在运行'; return 1; }
-
-    while IFS='|' read -r dev e4 e6 eg4 eg6; do
-        [[ -n "$dev" ]] || continue
-        # 地址必须一个不少
-        for a in $e4 $e6; do
-            ip -o addr show dev "$dev" 2>/dev/null | grep -qF " $a " \
-                || { printf '%s 上缺少地址 %s' "$dev" "$a"; return 1; }
-        done
-        # 网关必须还在（v4 与 v6 分别查，混查会把 v6 网关漏掉）
-        for a in $eg4; do
-            _netd_gateways 4 "$dev" | grep -qxF -- "$a" \
-                || { printf '%s 上缺少 IPv4 默认网关 %s' "$dev" "$a"; return 1; }
-        done
-        for a in $eg6; do
-            _netd_gateways 6 "$dev" | grep -qxF -- "$a" \
-                || { printf '%s 上缺少 IPv6 默认网关 %s' "$dev" "$a"; return 1; }
-        done
-    done <"$dir/expect" 2>/dev/null
-
-    # 连通性：有默认路由就说明至少能发包，再确认能解析域名
-    if ip route show default 2>/dev/null | grep -q .; then
-        getent hosts "${NETD_PROBE_NAME:-example.com}" >/dev/null 2>&1 \
-            || { printf '默认路由在，但域名解析失败'; return 1; }
-    fi
-    return 0
-}
-
-# ============================================================
-# 主流程
-# ============================================================
-
-# 扫描现场，结果放进 NETD_PLAN_* 这几个数组（供预览与执行共用）
-_netd_plan() {
-    NETD_PLAN_DEVS=()
-    NETD_PLAN_MODES=()
-    NETD_PLAN_FILES=()
-
-    local dev
-    while IFS= read -r dev; do
-        [[ -n "$dev" ]] || continue
-        NETD_PLAN_DEVS+=("$dev")
-        NETD_PLAN_MODES+=("$(_netd_dhcp_mode "$dev")")
-        NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/99-vansour-networkd-$dev.network")
-    done < <(_netd_phys_links)
-    return 0
-}
-
-netd_status() {
-    local dev
-
-    ui_section "服务"
-    if _netd_have_networkd; then
-        if _netd_active; then
-            ui_kv "systemd-networkd" "运行中"
+    # 1) 全部 swapoff
+    while read -r entry type _; do
+        [[ -n "$entry" ]] || continue
+        [[ "$entry" == "Filename" ]] && continue
+        if swapoff "$entry" 2>/dev/null; then
+            log_ok "已关闭 $entry（$type）"
         else
-            ui_kv "systemd-networkd" "已安装，未运行"
+            log_err "swapoff $entry 失败"
+            fail=1
         fi
-    else
-        ui_kv "systemd-networkd" "不可用（systemd 未提供 networkctl）"
-    fi
+    done < /proc/swaps
 
-    ui_section "链路"
-    while IFS= read -r dev; do
-        [[ -n "$dev" ]] || continue
-        local mode file
-        mode="$(_netd_dhcp_mode "$dev")"
-        file="$(_netd_managed_file "$dev")"
-        printf '  %s%s%s  %s  %s\n' "$C_BCYAN" "$(_pad_right "$dev" 14)" "$C_RESET" \
-            "$([[ "$mode" == dhcp ]] && echo 'DHCP  ' || echo '静态  ')" \
-            "${file:-（无 .network，未被 networkd 接管）}"
-    done < <(_netd_phys_links)
-
-    ui_section "冲突"
-    local found=0 u
-    while IFS= read -r u; do
-        [[ -n "$u" ]] || continue
-        found=1
-        printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$u"
-    done < <(_netd_conflict_units)
-    (( found )) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
-
-    local pkg=()
-    while IFS= read -r u; do
-        [[ -n "$u" ]] && pkg+=("$u")
-    done < <(_netd_conflict_pkgs)
-    if ((${#pkg[@]})); then
-        printf '  %s可卸载的包: %s%s\n' "$C_DIM" "${pkg[*]}" "$C_RESET"
-    fi
-
-    module_end
-}
-
-netd_enable() {
-    require_root
-
-    if ! _netd_have_networkd; then
-        module_begin "启用 systemd-networkd"
-        log_err "本机没有 systemd-networkd（networkctl 不存在）。"
-        log_info "Debian 上它在 systemd 包里，可用 systemctl status systemd-networkd 确认。"
-        module_end
-        return 1
-    fi
-
-    module_begin "启用 systemd-networkd"
-    _netd_plan
-
-    if ((${#NETD_PLAN_DEVS[@]} == 0)); then
-        log_err "没有检测到物理网卡，已中止。"
-        module_end
-        return 1
-    fi
-
-    # ---- 冲突服务与软件包 ----
-    local units=() pkgs=() u
-    while IFS= read -r u; do [[ -n "$u" ]] && units+=("$u"); done < <(_netd_conflict_units)
-    while IFS= read -r u; do [[ -n "$u" ]] && pkgs+=("$u"); done < <(_netd_conflict_pkgs)
-
-    local removal=''
-    if ((${#pkgs[@]})); then
-        removal="$(_netd_remove_simulate "${pkgs[@]}")"
-        local bad
-        if ! bad="$(_netd_purge_guard "$removal")"; then
-            module_begin "启用 systemd-networkd"
-            log_err "卸载预览里包含关键包「$bad」，已中止，未做任何修改。"
-            log_info "这会连带破坏系统。请手动处理冲突服务后再试。"
-            printf '%s\n' "$removal" | sed 's/^/    /'
-            module_end
-            return 1
-        fi
-    fi
-
-    # ---- 预览 ----
-    module_begin "启用 systemd-networkd · 确认"
-    ui_section "将删除的配置（全新部署）"
-    local f found_victim=0
-    shopt -s nullglob
-    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
-        found_victim=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
-    done
-    shopt -u nullglob
-    ((found_victim)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
-
-    ui_section "将生成的配置"
-    local i dev mode
-    for i in "${!NETD_PLAN_DEVS[@]}"; do
-        dev="${NETD_PLAN_DEVS[i]}"
-        mode="${NETD_PLAN_MODES[i]}"
-        printf '  %s+%s %s（%s）\n' "$C_GREEN" "$C_RESET" "${NETD_PLAN_FILES[i]}" \
-            "$([[ "$mode" == dhcp ]] && echo DHCP || echo 静态，复刻当前地址)"
-    done
-
-    ui_section "将停止并卸载的冲突服务"
-    if ((${#units[@]} == 0)) && ((${#pkgs[@]} == 0)); then
-        printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
-    else
-        for u in "${units[@]}"; do
-            printf '  %s-%s %s.service\n' "$C_RED" "$C_RESET" "$u"
-        done
-        if ((${#pkgs[@]})); then
-            printf '\n'
-            ui_section "将卸载的软件包（含连带依赖）"
-            printf '%s\n' "$removal" | sed 's/^/  /'
-        fi
-    fi
-
-    ui_section "执行顺序"
-    printf '  1. 生成 .network 配置并验证语法\n'
-    printf '  2. 启动 systemd-networkd，确认地址 / 网关 / 解析都还在\n'
-    printf '  3. 验证通过后才停止并卸载冲突服务\n'
-    printf '  4. 挂 %s 秒看门狗，等你确认\n' "$NETD_WATCHDOG_DELAY"
-
-    printf '\n'
-    log_warn "本操作会卸载上列软件包，卸载后无法用 apt 一条命令还原（看门狗会自动重装）。"
-    if ! confirm "确认启用 systemd-networkd?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    # ---- 快照 ----
-    module_begin "启用 systemd-networkd · 执行"
-    if ! _netd_snapshot; then
-        log_err "无法保存现场快照，为安全起见不做任何修改。"
-        module_end
-        return 1
-    fi
-    _netd_expect_export
-    log_ok "现场已保存到 $NETD_STATE_DIR"
-
-    # 看门狗必须在这里挂：从写第一个配置文件开始就有断网风险，
-    # 如果等到卸载完再挂，卸载那一步断线就再也没人救场了。
-    _netd_watchdog_arm || {
-        log_err "无法启动自动回滚看门狗，为避免失联不做任何修改。"
-        _netd_watchdog_cleanup
-        module_end
-        return 1
-    }
-
-    # ---- 1. 清空原有配置，按当前状态重新生成 ----
-    # 全新部署语义：目录里的 .network / .netdev 全部删掉再写。
-    # 保留别人的配置文件是没有意义的 —— 它们与新生成的抢同一条链路，
-    # 谁生效取决于文件名排序，而排序不是用户能一眼看出来的东西。
-    ui_section "清空并生成配置"
+    # 2) 删掉文件形式的 swap 文件本身（分区不能删，
+    #    它的数据在块设备上，swapoff 就够了）
     local f
-    shopt -s nullglob
-    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
-        if rm -f "$f"; then
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if rm -f "$f" 2>/dev/null; then
             log_ok "已删除 $f"
         else
-            log_err "删除 $f 失败，正在回滚..."
-            _netd_rollback
-            module_end
-            return 1
+            log_err "删除 $f 失败"
+            fail=1
         fi
-    done
-    shopt -u nullglob
+    done < <(_swap_active_files)
 
-    local file
-    for i in "${!NETD_PLAN_DEVS[@]}"; do
-        dev="${NETD_PLAN_DEVS[i]}"
-        file="${NETD_PLAN_FILES[i]}"
-        mkdir -p "$NETD_NETWORK_DIR"
-        if ! _netd_write_file "$dev" "${NETD_PLAN_MODES[i]}" "$file"; then
-            log_err "写入 $file 失败，正在回滚..."
-            _netd_rollback
-            module_end
-            return 1
-        fi
-        log_ok "已生成 $file"
-    done
-
-    # ---- 2. 启动 networkd 并验证 ----
-    ui_section "启动并验证"
-    systemctl enable systemd-networkd.socket >/dev/null 2>&1 || true
-    if ! systemctl enable --now systemd-networkd >/dev/null 2>&1; then
-        log_err "启动 systemd-networkd 失败，正在回滚..."
-        _netd_rollback
-        module_end
-        return 1
-    fi
-
-    # 给它时间接管链路
-    local why='' ok=0 n
-    for ((n = 0; n < 30; n++)); do
-        if why="$(_netd_verify)"; then ok=1; break; fi
-        sleep 1
-    done
-
-    if ((!ok)); then
-        log_err "验证未通过（$why），正在回滚..."
-        _netd_rollback
-        module_end
-        return 1
-    fi
-    log_ok "networkd 已接管，地址与网关均与迁移前一致。"
-
-    # ---- 3. 停止并卸载冲突服务 ----
-    ui_section "移除冲突服务"
-    local failed=0
-    for u in "${units[@]}"; do
-        if systemctl stop "$u.service" >/dev/null 2>&1; then
-            log_ok "已停止 $u"
+    # 3) fstab 里所有 swap 行
+    if [[ -r "$SWAP_FSTAB" ]] && grep -qE '^[^#]*[[:space:]]swap[[:space:]]' "$SWAP_FSTAB"; then
+        local tmp
+        tmp="$(mktemp)" || return 1
+        if awk '!(NF >= 3 && $3 == "swap")' "$SWAP_FSTAB" >"$tmp" \
+           && install_keep_mode "$tmp" "$SWAP_FSTAB"; then
+            log_ok "已移除 $SWAP_FSTAB 中的 swap 条目"
         else
-            log_warn "停止 $u 失败（可能本来就没在跑）"
+            log_err "清理 $SWAP_FSTAB 失败"
+            fail=1
         fi
-        systemctl disable "$u.service" >/dev/null 2>&1 || true
-    done
-
-    if ((${#pkgs[@]})); then
-        case "$DISTRO_FAMILY" in
-            debian)
-                DEBIAN_FRONTEND=noninteractive apt-get remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
-                    || { log_err "卸载失败，正在回滚..."; _netd_rollback; module_end; return 1; }
-                ;;
-            rhel)
-                dnf remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
-                    || { log_err "卸载失败，正在回滚..."; _netd_rollback; module_end; return 1; }
-                ;;
-            *)
-                log_warn "当前发行版不支持自动卸载，请手动移除: ${pkgs[*]}"
-                failed=1
-                ;;
-        esac
-        ((failed == 0)) && log_ok "已卸载: ${pkgs[*]}"
+        rm -f "$tmp"
     fi
 
-    # 卸载动作本身也可能把刚验证过的链路弄坏（连带删依赖、触发 reload），
-    # 所以这里必须再验一次，而不是假定上一步的结果还成立。
-    local post=''
-    if ! post="$(_netd_verify)"; then
-        log_err "卸载冲突服务后验证失败（$post），正在回滚..."
-        _netd_rollback
-        module_end
-        return 1
-    fi
-    log_ok "卸载后复验通过，网络仍然正常。"
-
-    # ---- 4. 确认 ----
-    #
-    # 两种结果都要处理干净：
-    #   确认正常 → 撤看门狗，保留新配置
-    #   确认异常 → 立刻回滚，不等看门狗
-    # 两种都不做的话（用户直接 Ctrl-C 或 SSH 断掉），看门狗到点自会回滚。
-    ui_section "确认网络"
-    printf '\n'
-    log_warn "请立刻用另一个窗口测试 SSH 能否重连、能否上网。"
-    log_warn "若 ${NETD_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚到迁移前。"
-    printf '\n'
-    if confirm "网络是否正常？" y; then
-        _netd_watchdog_confirm
-        _netd_watchdog_cleanup
-        log_ok "已确认，看门狗已撤销。"
-    else
-        log_info "正在立即回滚（不等看门狗）..."
-        _netd_watchdog_cleanup
-        _netd_rollback
-        module_end
-        return 1
-    fi
-
-    ui_section "完成"
-    _netd_short_status
-    module_end
+    ((fail)) && return 1
+    return 0
 }
 
-# 按当前状态写单个配置文件（先写到临时文件再 install，避免半截文件）
-_netd_write_file() {
-    local dev="$1" mode="$2" file="$3" tmp
+# 预览用：即将被清掉的 swap 条目与 fstab 行
+_swap_list_all_swaps() {
+    local entry type
+    while read -r entry type _; do
+        [[ -n "$entry" ]] || continue
+        [[ "$entry" == "Filename" ]] && continue
+        printf '%s\t%s\n' "$entry" "$type"
+    done < /proc/swaps
+}
+
+_swap_list_fstab_swaps() {
+    [[ -r "$SWAP_FSTAB" ]] || return 0
+    awk 'NF >= 3 && $3 == "swap" { printf "%d\t%s\n", NR, $0 }' "$SWAP_FSTAB"
+}
+
+# ------------------------------------------------------------
+# 展示
+# ------------------------------------------------------------
+_swap_show_table() {
+    local name type size used prio
+    printf '  %s%s%s\n' "$C_DIM" \
+        "$(printf '%s %s %s %s %s' \
+            "$(_pad_right "名称" 26)" "$(_pad_right "类型" 8)" \
+            "$(_pad_right "大小" 10)" "$(_pad_right "已用" 10)" "优先级")" "$C_RESET"
+    while read -r name type size used prio; do
+        [[ "$name" == "Filename" ]] && continue
+        printf '  %s %s %s %s %s\n' \
+            "$(_pad_right "$name" 26)" "$(_pad_right "$type" 8)" \
+            "$(_pad_right "$(_swap_human_kb "$size")" 10)" \
+            "$(_pad_right "$(_swap_human_kb "$used")" 10)" "${prio:--}"
+    done < /proc/swaps
+}
+
+# ------------------------------------------------------------
+# 配置渲染 / 写入
+# ------------------------------------------------------------
+_swap_zram_render() {
+    local size_mb="$1"
+    printf '# 由 Linux 一键配置脚本生成，请勿手工编辑\n'
+    printf '# 生成方式: 「Swap 管理 → 配置 zram」\n'
+    printf '#\n'
+    printf '# 大小 = 内存 MB − 1（当前为 %s MB）。\n' "$size_mb"
+    printf '# zram-size 里的 ram 是 MiB 单位的 MemTotal。\n\n'
+    printf '[zram0]\n'
+    printf 'zram-size = ram - 1\n'
+    # 优先级高于普通 swapfile（-1 到 -2）。本模块会清掉所有磁盘
+    # swap，这个值主要是为了将来有人手工加回 swapfile 时 zram 仍然优先。
+    printf 'swap-priority = 100\n'
+    return 0
+}
+
+_swap_write_conf() {
+    local tmp
+    mkdir -p "$(dirname "$SWAP_ZRAM_CONF")" || return 1
     tmp="$(mktemp)" || return 1
-    _netd_render "$dev" "$mode" \
-        "$(_netd_addrs4 "$dev" | tr '\n' ' ')" \
-        "$(_netd_addrs6 "$dev" | tr '\n' ' ')" \
-        "$(_netd_gateways 4 "$dev" | tr '\n' ' ')$(_netd_gateways 6 "$dev" | tr '\n' ' ')" \
-        "$(_netd_extra_routes 4 "$dev" | tr '\n' ' ')" \
-        "$(_netd_mtu "$dev")" >"$tmp" || { rm -f "$tmp"; return 1; }
-    install -m 0644 "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    _swap_zram_render "$(_swap_zram_size_mb)" >"$tmp" || { rm -f "$tmp"; return 1; }
+    install_keep_mode "$tmp" "$SWAP_ZRAM_CONF" || { rm -f "$tmp"; return 1; }
     rm -f "$tmp"
     return 0
 }
 
-_netd_short_status() {
-    local dev
-    while IFS= read -r dev; do
-        [[ -n "$dev" ]] || continue
-        ui_kv "$dev" "$(_netd_addrs4 "$dev" | head -1)  ${C_DIM}网关 $(_netd_gateways 4 "$dev" | head -1)${C_RESET}"
-    done < <(_netd_phys_links)
+_swap_write_sysctl() {
+    mkdir -p "$(dirname "$SWAP_SYSCTL_CONF")" || return 1
+    {
+        printf '# 由 Linux 一键配置脚本生成\n'
+        printf '# 有 zram 时 swappiness 调高：换出到内存盘比换出到磁盘便宜。\n'
+        printf 'vm.swappiness = %s\n' "$SWAP_SWAPPINESS"
+    } >"$SWAP_SYSCTL_CONF"
 }
-
-menu_networkd() {
-    local items=(
-        "状态查看"
-        "启用 systemd-networkd"
-    )
-    local fns=(netd_status netd_enable)
-    run_submenu "systemd-networkd" items fns
-}
-
-register_module "networkd" "网络管理" "menu_networkd" "启用 systemd-networkd"
-
-
-# ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/08-resolved.sh
-# ════════════════════════════════════════════════════════════
-# ============================================================
-# 模块: systemd-resolved
-# id: resolved
-#
-# 把系统切换到 systemd-resolved 做 DNS 解析。
-#
-# 三件事：
-#   1. 让 resolved 接管 /etc/resolv.conf（改成指向它维护的 stub 的符号链接）
-#   2. 识别并卸载会抢 53 端口的本地解析器（dnsmasq / unbound / named /
-#      pdns-recursor / coredns / stubby / dnscrypt-proxy）
-#   3. 上游 DNS 固定为 Cloudflare + Google（明文），不提供选择；
-#      只走明文，不启用 DoT
-#
-# 安全模型与 07-networkd 一致：快照 → 看门狗 → 验证 → 卸载 → 复验 → 确认。
-# 但 DNS 的失败模式不同：网络还在、解析没了，症状是「能 ping IP 不能开网页」，
-# 比断网更难察觉，所以每一步都必须用真实查询验证，不能只看服务状态。
-# ============================================================
-
-RESOLVED_CONF_FILE="${RESOLVED_CONF_FILE:-/etc/systemd/resolved.conf}"
-RESOLVED_DROPIN_DIR="${RESOLVED_DROPIN_DIR:-/etc/systemd/resolved.conf.d}"
-RESOLVED_OUR_DROPIN="${RESOLVED_OUR_DROPIN:-$RESOLVED_DROPIN_DIR/99-vansour-resolved.conf}"
-RESOLVED_STUB="${RESOLVED_STUB:-/run/systemd/resolve/stub-resolv.conf}"
-RESOLVED_STATE_DIR="${RESOLVED_STATE_DIR:-/run/vansour-resolved}"
-RESOLVED_WATCHDOG_UNIT="${RESOLVED_WATCHDOG_UNIT:-vansour-resolved-rollback}"
-RESOLVED_WATCHDOG_DELAY="${RESOLVED_WATCHDOG_DELAY:-120}"
-RESOLVED_PROBE_NAME="${RESOLVED_PROBE_NAME:-example.com}"
-RESOLV_CONF="${RESOLV_CONF:-/etc/resolv.conf}"
 
 # ------------------------------------------------------------
-# 上游 DNS：固定 Cloudflare + Google，只写明文
-#
-# 每家配两个地址：只写一个 nameserver 等于单点故障，主地址挂了
-# 整体就不可用。
-#
-# 只保留明文 —— DoT 需要 853 端口与证书主机名校验，是另一套流程，
-# 本模块不提供。
+# 快照 / 回滚
 # ------------------------------------------------------------
-RESOLVED_DNS_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4)
-RESOLVED_DNS_V6=(
-    2606:4700:4700::1111 2606:4700:4700::1001
-    2001:4860:4860::8888 2001:4860:4860::8844
-)
+_swap_snapshot() {
+    local dir="$SWAP_STATE_DIR"
+    local -a victims=("$SWAP_ZRAM_CONF" "$SWAP_SYSCTL_CONF" "$SWAP_SYSCTL_LEGACY")
+    local f
 
-# 本机是否真的有可用的 IPv4 / IPv6。
-# 判据是默认路由而不是「有没有地址」：只有 link-local 的 IPv6 地址
-# 写进去也无法解析。
-_resolved_has_ipv4() {
-    ip -4 route show default 2>/dev/null | grep -q .
-}
-
-_resolved_has_ipv6() {
-    ip -6 route show default 2>/dev/null | grep -q .
-}
-
-# 要写入的 DNS 列表（空格分隔）。只含明文地址，不含 DoT 的 #主机名。
-_resolved_upstream_dns() {
-    local out=()
-    _resolved_has_ipv4 && out+=("${RESOLVED_DNS_V4[@]}")
-    _resolved_has_ipv6 && out+=("${RESOLVED_DNS_V6[@]}")
-    # 两个协议栈都没有默认路由时退回 IPv4 那组：配置总得写点东西，
-    # 而且这种机器本来就上不了网，写什么都不会更糟。
-    ((${#out[@]})) || out=("${RESOLVED_DNS_V4[@]}")
-    printf '%s\n' "${out[@]}"
-}
-
-# 解析是否真的能用。用 getent 走系统 NSS 链路，等价于普通程序的行为。
-# 只查一次不够：resolved 刚重启时它自己的上游连接尚未建立。
-_resolved_probe_system() {
-    getent hosts "$RESOLVED_PROBE_NAME" >/dev/null 2>&1
-}
-
-# 直接问指定 DNS 服务器能否解析。
-#   0 = 可用   1 = 不可用   2 = 系统上没有查询工具，无法判断
-#
-# nslookup 有 bind / busybox 等多个实现，退出码语义不完全一致，而失败
-# 信息（timed out / SERVFAIL 等）一定会出现在输出里。以输出为准更稳。
-_resolved_probe_server() {
-    local server="$1" out rc
-
-    if have_cmd dig; then
-        out="$(dig +short +time=3 +tries=1 "@$server" "$RESOLVED_PROBE_NAME" A 2>&1)" && rc=0 || rc=$?
-        ((rc == 0)) && [[ -n "$out" ]] && return 0
-        return 1
-    fi
-
-    if have_cmd host; then
-        out="$(host -W 3 "$RESOLVED_PROBE_NAME" "$server" 2>&1)" && rc=0 || rc=$?
-        ((rc == 0)) && printf '%s' "$out" | grep -q 'has address' && return 0
-        return 1
-    fi
-
-    local is_busybox=0
-    if have_cmd nslookup; then
-        out="$(nslookup "$RESOLVED_PROBE_NAME" "$server" 2>&1)"
-    elif have_cmd busybox; then
-        is_busybox=1
-        out="$(busybox nslookup "$RESOLVED_PROBE_NAME" "$server" 2>&1)"
-    else
-        return 2
-    fi
-
-    if printf '%s' "$out" | grep -qiE 'timed out|no servers could be reached|SERVFAIL|REFUSED|NXDOMAIN|can.t find'; then
-        return 1
-    fi
-    if ((is_busybox)); then
-        printf '%s' "$out" | grep -q 'Name:' && return 0
-    else
-        printf '%s' "$out" | grep -q 'Non-authoritative answer' && return 0
-    fi
-    return 1
-}
-
-# nsswitch.conf 里 resolve 模块的位置。不在 hosts 行里的话，
-# 即使 resolved 在跑，glibc 也不会用它（只有 resolvectl 这类走 D-Bus 的会）。
-_resolved_nss_ok() {
-    local line
-    line="$(awk '$1 == "hosts:" { print; exit }' /etc/nsswitch.conf 2>/dev/null)"
-    [[ -n "$line" ]] || return 1
-    [[ "$line" == *resolve* ]]
-}
-
-# ============================================================
-# 冲突探测
-# ============================================================
-_resolved_conflict_units() {
-    local u
-    for u in "${RESOLVED_CONFLICT_UNITS[@]}"; do
-        _resolved_unit_installed "$u" && printf '%s\n' "$u"
-    done
-}
-
-_resolved_pkg_installed() {
-    case "$DISTRO_FAMILY" in
-        debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed' ;;
-        rhel)   rpm -q "$1" >/dev/null 2>&1 ;;
-        *)      return 1 ;;
-    esac
-}
-
-_resolved_conflict_pkgs() {
-    local list_name=""
-    case "$DISTRO_FAMILY" in
-        debian) list_name="RESOLVED_CONFLICT_PKGS_DEB" ;;
-        rhel)   list_name="RESOLVED_CONFLICT_PKGS_RHEL" ;;
-        *)      return 0 ;;
-    esac
-    local -n _rp="$list_name"
-    local p
-    for p in "${_rp[@]}"; do
-        _resolved_pkg_installed "$p" && printf '%s\n' "$p"
-    done
-}
-
-# 卸载模拟。输出每行一个包名，与 07-networkd 里的实现保持同一套解析。
-_resolved_remove_simulate() {
-    (($#)) || return 0
-    case "$DISTRO_FAMILY" in
-        debian)
-            DEBIAN_FRONTEND=noninteractive apt-get remove -s -- "$@" 2>/dev/null \
-                | awk '
-                    /^The following packages will be REMOVED:/ { s = 1; next }
-                    !s { next }
-                    /^[0-9]+ upgraded/ || /^$/ { exit }
-                    { for (i = 1; i <= NF; i++) print $i }
-                '
-            ;;
-        rhel) printf '%s\n' "$@" ;;
-        *)    printf '%s\n' "$@" ;;
-    esac
-}
-
-# 卸载预览里出现关键包就拒绝。按包名精确比对，不做子串匹配。
-_resolved_purge_guard() {
-    local removal="$1" line bad tok
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        for tok in $line; do
-            tok="${tok%%:*}"
-            for bad in "${RESOLVED_PURGE_FORBIDDEN[@]}"; do
-                if [[ "$tok" == "$bad" || "$tok" == "$bad"-* ]]; then
-                    printf '%s' "$tok"
-                    return 1
-                fi
-            done
-        done
-    done <<<"$removal"
-    return 0
-}
-
-# ============================================================
-# 现场快照 / 回滚
-# ============================================================
-_resolved_snapshot() {
-    local dir="$RESOLVED_STATE_DIR"
     rm -rf "$dir"
     mkdir -p "$dir" || return 1
 
-    # /etc/resolv.conf 按字节复制，符号链接按链接复制（cp -a 保留相对目标）
-    local r="${RESOLV_CONF:-/etc/resolv.conf}"
-    if [[ -e "$r" || -L "$r" ]]; then
-        cp -a "$r" "$dir/resolv.conf" 2>/dev/null || return 1
-        printf '1\n' >"$dir/resolv_existed"
-    else
-        printf '0\n' >"$dir/resolv_existed"
-    fi
-
-    # resolved 的服务启用状态与运行状态
-    local state
-    state="$(systemctl is-enabled systemd-resolved 2>/dev/null || true)"
-    printf '%s\n' "${state:-disabled}" >"$dir/resolved_was_enabled"
-    if _resolved_active; then
-        printf '1\n' >"$dir/resolved_was_active"
-    else
-        printf '0\n' >"$dir/resolved_was_active"
-    fi
-
-    # 主配置与 drop-in 目录下的全部文件。启用时两者都会被删掉换成本
-    # 工具的一份，回滚必须原样放回 —— 包括别的工具写的 drop-in。
-    # 主配置与我们自己的目标文件必须无条件列入（即使还不存在）——
-    # 回滚要负责把它们删掉，只记「当时存在的文件」会漏掉我们新建的那份。
-    local -a victims=("$RESOLVED_CONF_FILE" "$RESOLVED_OUR_DROPIN")
-    local f
+    # 整个 conf.d 目录与主配置。我们写入时会清空 conf.d，
+    # 所以每个文件都得记下来（含我们自己那份，即使还不存在）。
     shopt -s nullglob
-    for f in "$RESOLVED_DROPIN_DIR"/*; do
+    for f in "$SWAP_ZRAM_CONF_D"/*; do
         [[ -f "$f" ]] || continue
-        [[ "$f" == "$RESOLVED_OUR_DROPIN" ]] && continue
+        [[ "$f" == "$SWAP_ZRAM_CONF" ]] && continue
         victims+=("$f")
     done
     shopt -u nullglob
+
     files_snapshot "$dir/conf" "${victims[@]}" || return 1
 
-    # 冲突单元与软件包
-    : >"$dir/units"
-    local u
-    for u in "${RESOLVED_CONFLICT_UNITS[@]}"; do
-        state="$(systemctl is-enabled "$u.service" 2>/dev/null || true)"
-        printf '%s %s\n' "$u" "${state:-not-found}" >>"$dir/units"
-    done
+    # 正在使用的 swap 设备，回滚时据此重新启用
+    _swap_active_all >"$dir/active_swaps"
 
-    _resolved_snapshot_pkgs >"$dir/packages"
+    # fstab 整份备份：_swap_clear_all 会移除其中所有 swap 行，
+    # 回滚必须原样放回（包括与本模块无关的 swap 分区条目）。
+    if [[ -e "$SWAP_FSTAB" ]]; then
+        cp -a "$SWAP_FSTAB" "$dir/fstab" 2>/dev/null || return 1
+        printf '1\n' >"$dir/fstab_existed"
+    else
+        printf '0\n' >"$dir/fstab_existed"
+    fi
+
+    # 文件形式的 swap：内容不备份（可能有几十 GB），只记清单与大小。
+    # 回滚时用 fallocate 重建再 mkswap —— 换出的页本来就无法恢复，
+    # 恢复的是「有这块 swap」这件事本身。
+    : >"$dir/swapfiles"
+    local f sz
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        sz="$(stat -c %s "$f" 2>/dev/null)"
+        [[ "$sz" =~ ^[0-9]+$ ]] || continue
+        printf '%s\t%s\n' "$f" "$sz" >>"$dir/swapfiles"
+    done < <(_swap_active_files)
+
+    # 管理路径即使当前没启用、也不在 /proc/swaps 里，只要文件在就记下
+    if [[ -e "$SWAP_FILE" ]] && ! grep -qxF "$SWAP_FILE" <(cut -f1 "$dir/swapfiles" 2>/dev/null); then
+        sz="$(stat -c %s "$SWAP_FILE" 2>/dev/null)"
+        [[ "$sz" =~ ^[0-9]+$ ]] && printf '%s\t%s\n' "$SWAP_FILE" "$sz" >>"$dir/swapfiles"
+    fi
     return 0
 }
 
-# 要记的包 = 冲突包 + 模拟卸载会连带删掉的包，输出 pkg=version。
-# 记版本是为了回滚时装回原样，而不是被升级到仓库当前版本。
-_resolved_snapshot_pkgs() {
-    local pkgs=() names=() p
-    while IFS= read -r p; do
-        [[ -n "$p" ]] && pkgs+=("$p")
-    done < <(_resolved_conflict_pkgs)
-    ((${#pkgs[@]})) || return 0
-
-    while IFS= read -r p; do
-        [[ -n "$p" ]] && names+=("$p")
-    done < <(
-        printf '%s\n' "${pkgs[@]}"
-        _resolved_remove_simulate "${pkgs[@]}" \
-            | grep -v '^$' \
-            | grep -vxF -f <(printf '%s\n' "${pkgs[@]}")
-    )
-
-    local n
-    for n in "${names[@]}"; do
-        case "$DISTRO_FAMILY" in
-            debian)
-                p="$(dpkg-query -W -f='${Version}' "$n" 2>/dev/null)"
-                [[ -n "$p" ]] && printf '%s=%s\n' "$n" "$p"
-                ;;
-            rhel)
-                p="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$n" 2>/dev/null)"
-                [[ -n "$p" && "$p" != *"not installed"* ]] && printf '%s=%s\n' "$n" "$p"
-                ;;
-        esac
-    done
-}
-
-# 回滚。顺序很关键：先恢复 /etc/resolv.conf，系统立刻找回解析能力，
-# 再慢慢处理服务与软件包 —— 解析恢复得越早，回滚过程中的可用性越好。
-_resolved_rollback() {
-    local dir="$RESOLVED_STATE_DIR"
-    local r="${RESOLV_CONF:-/etc/resolv.conf}"
+_swap_rollback() {
+    local dir="$SWAP_STATE_DIR"
 
     if [[ ! -d "$dir" ]]; then
         log_warn "找不到现场快照 $dir，无法自动回滚。"
         return 1
     fi
 
-    log_info "正在回滚到迁移前的状态..."
+    log_info "正在回滚到变更前的状态..."
 
-    # 1) resolv.conf 立即还原
-    if [[ -e "$dir/resolv_existed" ]] && [[ "$(cat "$dir/resolv_existed")" == "1" ]]; then
-        rm -f "$r"
-        cp -a "$dir/resolv.conf" "$r" 2>/dev/null || true
-    else
-        rm -f "$r"
-    fi
+    # 1) 停掉 zram，避免与恢复后的 swap 抢占
+    local dev
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        swapoff "$dev" 2>/dev/null || true
+    done < <(_swap_zram_devices)
 
-    # 2) 主配置与 drop-in 全部还原（原本没有的会被删掉）
+    # 2) 配置文件还原
     files_restore "$dir/conf"
 
-    # 3) 重装软件包（在恢复单元状态之前，否则 start 找不到单元）
-    local specs=() names=() spec
-    while IFS= read -r spec; do
-        [[ -n "$spec" ]] || continue
-        specs+=("$spec")
-        names+=("${spec%%=*}")
-    done <"$dir/packages" 2>/dev/null
-    if ((${#specs[@]})); then
-        log_info "重新安装 ${#specs[@]} 个软件包..."
-        case "$DISTRO_FAMILY" in
-            debian)
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
-                    -- "${specs[@]}" >/dev/null 2>&1 \
-                    || log_warn "重装软件包失败，请手动执行: apt-get install ${names[*]}"
-                ;;
-            rhel)
-                dnf install -y -- "${names[@]}" >/dev/null 2>&1 \
-                    || log_warn "重装软件包失败，请手动执行: dnf install ${names[*]}"
-                ;;
-        esac
-    fi
-
-    # 4) 恢复冲突单元状态。not-found 表示原本就没有，跳过。
-    local u state
-    while read -r u state; do
-        [[ -n "$u" ]] || continue
-        [[ "$state" == "not-found" ]] && continue
-        systemctl unmask "$u.service" >/dev/null 2>&1 || true
-        case "$state" in
-            enabled)
-                systemctl enable "$u.service" >/dev/null 2>&1 || true
-                systemctl start "$u.service" >/dev/null 2>&1 || true
-                ;;
-            masked)  systemctl mask "$u.service" >/dev/null 2>&1 || true ;;
-            *)       systemctl disable "$u.service" >/dev/null 2>&1 || true ;;
-        esac
-    done <"$dir/units" 2>/dev/null
-
-    # 5) resolved 回到原来的启用/运行状态
-    if [[ -f "$dir/resolved_was_enabled" ]]; then
-        case "$(cat "$dir/resolved_was_enabled")" in
-            enabled)  systemctl enable systemd-resolved >/dev/null 2>&1 || true ;;
-            masked)   systemctl mask systemd-resolved >/dev/null 2>&1 || true ;;
-            *)        systemctl disable systemd-resolved >/dev/null 2>&1 || true ;;
-        esac
-    fi
-    if [[ -f "$dir/resolved_was_active" ]] && [[ "$(cat "$dir/resolved_was_active")" == "0" ]]; then
-        systemctl stop systemd-resolved >/dev/null 2>&1 || true
+    # 3) fstab 整份放回。原本不存在就删掉，不能留个我们建的文件。
+    if [[ -f "$dir/fstab_existed" ]] && [[ "$(cat "$dir/fstab_existed")" == "1" ]]; then
+        rm -f "$SWAP_FSTAB"
+        cp -a "$dir/fstab" "$SWAP_FSTAB" 2>/dev/null || true
     else
-        systemctl restart systemd-resolved >/dev/null 2>&1 || true
+        rm -f "$SWAP_FSTAB"
     fi
+
+    # 4) 重建被删掉的 swapfile，并按原清单重新 swapon
+    local path size
+    if [[ -f "$dir/swapfiles" ]]; then
+        while IFS=$'\t' read -r path size; do
+            [[ -n "$path" && -n "$size" ]] || continue
+            if [[ ! -e "$path" ]]; then
+                if have_cmd fallocate && fallocate -l "$size" "$path" 2>/dev/null; then
+                    :
+                elif have_cmd dd; then
+                    dd if=/dev/zero of="$path" bs=1M count="$((size / 1048576))" 2>/dev/null || true
+                fi
+                chmod 600 "$path" 2>/dev/null || true
+                mkswap "$path" >/dev/null 2>&1 || true
+            fi
+            if grep -qxF "$path" "$dir/active_swaps" 2>/dev/null; then
+                swapon "$path" 2>/dev/null || true
+            fi
+        done <"$dir/swapfiles"
+    fi
+
+    # 5) 非文件形式的 swap（分区、zram）原本启用的，重新启用
+    local entry
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        [[ -e "$entry" ]] || continue
+        _swap_is_active "$entry" && continue
+        swapon "$entry" 2>/dev/null || true
+    done <"$dir/active_swaps" 2>/dev/null
+
+    # 6) 让 zram-generator 按恢复后的配置重建设备
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl restart systemd-zram-setup@zram0.service >/dev/null 2>&1 || true
 
     rm -rf "$dir"
     log_ok "回滚完成。"
@@ -6086,540 +5787,842 @@ _resolved_rollback() {
 }
 
 # ============================================================
-# 看门狗（与 07-networkd 同一套做法）
+# 看门狗（与其它模块同一套做法）
 # ============================================================
-_resolved_watchdog_arm() {
-    local script="$RESOLVED_STATE_DIR/rollback.sh"
-    mkdir -p "$RESOLVED_STATE_DIR" || return 1
+_swap_watchdog_arm() {
+    local script="$SWAP_STATE_DIR/rollback.sh"
+    mkdir -p "$SWAP_STATE_DIR" || return 1
 
     {
         printf '#!/usr/bin/env bash\nset -uo pipefail\n'
         declare -f have_cmd log_info log_warn log_ok log_err log_debug \
-                    _resolved_active _resolved_rollback \
-                    files_restore _ts _log_write _log_rotate
-        # 脚本带 set -u：每个被引用的变量都必须有确定的值，少一个就当场退出，
-        # 保护等于没有。
-        printf 'RESOLVED_STATE_DIR=%q\n' "$RESOLVED_STATE_DIR"
-        printf 'RESOLV_CONF=%q\n' "${RESOLV_CONF:-/etc/resolv.conf}"
-        printf 'RESOLVED_OUR_DROPIN=%q\n' "$RESOLVED_OUR_DROPIN"
-        printf 'RESOLVED_DROPIN_DIR=%q\n' "$RESOLVED_DROPIN_DIR"
-        printf 'RESOLVED_CONF_FILE=%q\n' "$RESOLVED_CONF_FILE"
-        printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
+                    _swap_zram_devices _swap_rollback files_restore \
+                    _ts _log_write _log_rotate
+        # 脚本带 set -u：每个被引用的变量都必须有确定的值
+        printf 'SWAP_STATE_DIR=%q\n' "$SWAP_STATE_DIR"
+        printf 'SWAP_ZRAM_CONF=%q\n' "$SWAP_ZRAM_CONF"
+        printf 'SWAP_ZRAM_CONF_D=%q\n' "$SWAP_ZRAM_CONF_D"
+        printf 'SWAP_SYSCTL_CONF=%q\n' "$SWAP_SYSCTL_CONF"
+        printf 'SWAP_FSTAB=%q\n' "$SWAP_FSTAB"
+        printf 'SWAP_FILE=%q\n' "$SWAP_FILE"
         printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
             "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
         printf 'LOG_LEVEL=%q LOG_MAX_BYTES=%q LOG_FILE=%q\n' \
             "${LOG_LEVEL:-info}" "${LOG_MAX_BYTES:-1048576}" "${LOG_FILE:-/var/log/linux-toolkit.log}"
         printf '\n'
-        printf 'if [[ -e %q ]]; then\n' "$RESOLVED_STATE_DIR/confirmed"
-        printf '  echo "已确认解析正常，跳过回滚"\n'
+        printf 'if [[ -e %q ]]; then\n' "$SWAP_STATE_DIR/confirmed"
+        printf '  echo "已确认 swap 正常，跳过回滚"\n'
         printf 'else\n'
         printf '  echo "未在时限内确认，开始自动回滚"\n'
-        printf '  _resolved_rollback\n'
+        printf '  _swap_rollback\n'
         printf 'fi\n'
-        printf 'rm -rf %q\n' "$RESOLVED_STATE_DIR"
+        printf 'rm -rf %q\n' "$SWAP_STATE_DIR"
     } >"$script" || return 1
     chmod +x "$script" || return 1
 
     have_cmd systemctl || return 1
-    systemctl reset-failed "$RESOLVED_WATCHDOG_UNIT.timer" "$RESOLVED_WATCHDOG_UNIT.service" \
+    systemctl reset-failed "$SWAP_WATCHDOG_UNIT.timer" "$SWAP_WATCHDOG_UNIT.service" \
         >/dev/null 2>&1 || true
-    systemd-run --unit="$RESOLVED_WATCHDOG_UNIT" --on-active="$RESOLVED_WATCHDOG_DELAY" \
-        --description="resolved 迁移看门狗（超时自动回滚）" \
+    systemd-run --unit="$SWAP_WATCHDOG_UNIT" --on-active="$SWAP_WATCHDOG_DELAY" \
+        --description="swap 配置看门狗（超时自动回滚）" \
         /bin/bash "$script" >/dev/null 2>&1 || {
         log_err "无法启动看门狗（systemd-run 失败）。"
         return 1
     }
-    log_ok "看门狗已启动：${RESOLVED_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
+    log_ok "看门狗已启动：${SWAP_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
     return 0
 }
 
-_resolved_watchdog_confirm() {
-    mkdir -p "$RESOLVED_STATE_DIR" && : >"$RESOLVED_STATE_DIR/confirmed" || return 1
-    systemctl stop "$RESOLVED_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl stop "$RESOLVED_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "$RESOLVED_WATCHDOG_UNIT.timer" "$RESOLVED_WATCHDOG_UNIT.service" \
+_swap_watchdog_confirm() {
+    mkdir -p "$SWAP_STATE_DIR" && : >"$SWAP_STATE_DIR/confirmed" || return 1
+    systemctl stop "$SWAP_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$SWAP_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$SWAP_WATCHDOG_UNIT.timer" "$SWAP_WATCHDOG_UNIT.service" \
         >/dev/null 2>&1 || true
     return 0
 }
 
-_resolved_watchdog_cleanup() {
-    systemctl stop "$RESOLVED_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl stop "$RESOLVED_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "$RESOLVED_WATCHDOG_UNIT.timer" "$RESOLVED_WATCHDOG_UNIT.service" \
+_swap_watchdog_cleanup() {
+    systemctl stop "$SWAP_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$SWAP_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$SWAP_WATCHDOG_UNIT.timer" "$SWAP_WATCHDOG_UNIT.service" \
         >/dev/null 2>&1 || true
-    rm -rf "$RESOLVED_STATE_DIR"
+    rm -rf "$SWAP_STATE_DIR"
     return 0
 }
 
 # ============================================================
-# 写入 / 验证
+# 验证
 # ============================================================
-
-# 把上游 DNS 写进本工具的 drop-in。
-# 不直接改 resolved.conf：那是 systemd 包的 conffile，改它会让 apt 升级时
-# 弹 dpkg 提示，选错就把配置丢了（07 模块里的同类理由）。
-_resolved_write_dropin() {
-    local dns="$1" tmp
-    mkdir -p "$RESOLVED_DROPIN_DIR" || return 1
-    tmp="$(mktemp)" || return 1
-    {
-        printf '# 由 Linux 一键配置脚本生成，请勿手工编辑\n'
-        printf '# 生成方式: 「systemd-resolved → 启用 systemd-resolved」\n'
-        printf '[Resolve]\n'
-        if [[ -n "${dns// /}" ]]; then
-            printf 'DNS=%s\n' "$dns"
-        fi
-        # 明确清空 FallbackDNS：默认值会退到编译进二进制的公共 DNS，
-        # 与「保留现状」相悖，出问题时也不好排查。
-        printf 'FallbackDNS=\n'
-    } >"$tmp" || { rm -f "$tmp"; return 1; }
-    install -m 0644 "$tmp" "$RESOLVED_OUR_DROPIN" || { rm -f "$tmp"; return 1; }
-    rm -f "$tmp"
+# zram 生效的判据：/dev/zram0 出现在 /proc/swaps 里。
+# 不看 systemd-zram-setup@zram0.service 的 active 状态 —— 它是一次性
+# 单元，执行完就是 inactive(dead) 而 RemainAfterExit 未必为真，
+# 拿它当判据会把成功误判成失败。
+_swap_verify() {
+    local devs
+    devs="$(_swap_zram_devices)"
+    [[ -n "$devs" ]] || { printf '/proc/swaps 里没有 /dev/zramN'; return 1; }
     return 0
 }
 
-# 让 /etc/resolv.conf 指向 stub。
-# 原子替换符号链接：先建临时链接再 rename，避免中间出现「文件不存在」的
-# 瞬间 —— 那一瞬间所有 DNS 查询都会失败。
-_resolved_link_resolv() {
-    local target="$1" r="${RESOLV_CONF:-/etc/resolv.conf}" tmp
-    if [[ -d "$r" ]]; then
-        log_err "$r 是目录，无法替换为符号链接"
-        return 1
-    fi
-    tmp="${r}.vansour.$$"
-    rm -f "$tmp"
-    ln -s "$target" "$tmp" 2>/dev/null || return 1
-    if ! mv -T "$tmp" "$r" 2>/dev/null; then
-        # 老 coreutils / busybox 没有 -T，退回两步式（窗口极短）
-        rm -f "$tmp"
-        ln -sfn "$target" "$r" || return 1
-    fi
-    return 0
-}
-
-# 写完后验证。三件事缺一不可：
-#   服务在跑、resolv.conf 指向 stub、真实查询能通。
-# 只查前两项会出现「服务好好的、配置也对、就是解析不出来」（上游不通）。
-_resolved_verify() {
-    _resolved_active || { printf 'systemd-resolved 没有在运行'; return 1; }
-
-    local mode
-    mode="$(_resolved_resolv_mode)"
-    [[ "$mode" == "stub" ]] || { printf 'resolv.conf 未指向 stub（当前 %s）' "$mode"; return 1; }
-
-    _resolved_nss_ok || { printf 'nsswitch.conf 的 hosts 行里没有 resolve'; return 1; }
-
-    local i
-    for ((i = 0; i < 10; i++)); do
-        _resolved_probe_system && return 0
-        sleep 1
-    done
-    printf '域名解析失败（%s）' "$RESOLVED_PROBE_NAME"
-    return 1
-}
-
 # ============================================================
-# 界面
+# 1) 状态查看
 # ============================================================
-resolved_status() {
-    local mode
-    mode="$(_resolved_resolv_mode)"
-
-    ui_section "服务"
-    if _resolved_installed; then
-        if _resolved_active; then
-            ui_kv "systemd-resolved" "运行中"
-        else
-            ui_kv "systemd-resolved" "已安装，未运行"
-        fi
+swap_status() {
+    local mem size
+    ui_section "内存"
+    if mem="$(_swap_mem_mb)"; then
+        ui_kv "物理内存" "${mem} MB"
+        size="$(_swap_zram_size_mb)"
+        ui_kv "建议 zram" "$(_swap_human_mb "$size")  (内存 ${mem} MB − 1 MB)"
     else
-        ui_kv "systemd-resolved" "未安装"
+        ui_kv "物理内存" "读不到"
     fi
-    if _resolved_have_systemd; then
-        ui_kv "开机自启" "$(systemctl is-enabled systemd-resolved 2>/dev/null || echo 未知)"
+
+    ui_section "当前生效的 Swap"
+    if [[ -n "$(_swap_active_all)" ]]; then
+        _swap_show_table
     else
-        ui_kv "systemd" "未运行"
+        printf '  %s未启用任何 swap%s\n' "$C_DIM" "$C_RESET"
     fi
 
-    ui_section "resolv.conf"
-    ui_kv "路径" "${RESOLV_CONF:-/etc/resolv.conf}"
-    ui_kv "模式" "$(_resolved_mode_label "$mode")"
-    if [[ -L "${RESOLV_CONF:-/etc/resolv.conf}" ]]; then
-        ui_kv "指向" "$(readlink "${RESOLV_CONF:-/etc/resolv.conf}" 2>/dev/null)"
-    fi
-
-    ui_section "上游 DNS（启用时将写入的固定值）"
-    local dns
-    dns="$(_resolved_upstream_dns | tr '\n' ' ')"
-    ui_kv "Cloudflare / Google" "${dns% }"
-    ui_kv "地址族" "IPv4 $(_resolved_has_ipv4 && echo 有 || echo 无) / IPv6 $(_resolved_has_ipv6 && echo 有 || echo 无)"
-    if _resolved_nss_ok; then
-        ui_kv "NSS" "nsswitch.conf 已启用 resolve"
+    ui_section "zram"
+    if _swap_zram_pkg_installed; then
+        ui_kv "软件包" "systemd-zram-generator 已安装"
     else
-        ui_kv "NSS" "nsswitch.conf 的 hosts 行没有 resolve —— 普通程序不会走 resolved"
+        ui_kv "软件包" "systemd-zram-generator 未安装"
     fi
-
-    ui_section "解析自测"
-    if _resolved_probe_system; then
-        ui_kv "$RESOLVED_PROBE_NAME" "解析正常"
+    local devs
+    devs="$(_swap_zram_devices | tr '\n' ' ')"
+    ui_kv "已生效设备" "${devs:-无}"
+    if [[ -r "$SWAP_ZRAM_CONF" ]]; then
+        ui_kv "配置文件" "$SWAP_ZRAM_CONF"
     else
-        ui_kv "$RESOLVED_PROBE_NAME" "解析失败"
+        ui_kv "配置文件" "未写入"
+    fi
+    local zsize
+    if zsize="$(_swap_zram_sysfs /dev/zram0)"; then
+        ui_kv "zram0 大小" "$(_swap_human_mb "$zsize")"
     fi
 
-    ui_section "冲突的本地解析器"
-    local found=0 u holders
-    while IFS= read -r u; do
-        [[ -n "$u" ]] || continue
-        found=1
-        printf '  %s!%s %s（%s）\n' "$C_YELLOW" "$C_RESET" "$u" \
-            "$(systemctl is-active "$u.service" 2>/dev/null || echo unknown)"
-    done < <(_resolved_conflict_units)
-    holders="$(_resolved_port53_holders)"
-    if [[ -n "$holders" ]]; then
-        found=1
-        printf '  %s!%s 53 端口被占用: %s\n' "$C_YELLOW" "$C_RESET" "$(printf '%s' "$holders" | tr '\n' ' ')"
+    ui_section "Swappiness"
+    ui_kv "当前值" "$(sysctl -n vm.swappiness 2>/dev/null || echo 未知)"
+    if [[ -e "$SWAP_SYSCTL_CONF" ]]; then
+        ui_kv "本脚本配置" "$SWAP_SYSCTL_CONF"
+    else
+        ui_kv "本脚本配置" "未写入"
     fi
-    (( found )) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+
+    ui_section "旧的文件形式 Swap"
+    local files others=()
+    files="$(_swap_active_files)"
+    if [[ -n "$files" ]]; then
+        while IFS= read -r f; do printf '  %s\n' "$f"; done <<<"$files"
+        printf '  %s可执行「清理旧 swapfile」把它们换成 zram%s\n' "$C_DIM" "$C_RESET"
+    else
+        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+    fi
+
+    if [[ -e "$SWAP_FILE" ]]; then
+        ui_kv "$SWAP_FILE" "存在"
+    fi
+    local lines
+    lines="$(_swap_fstab_lines "$SWAP_FILE")"
+    if [[ -n "$lines" ]]; then
+        while IFS=$'\t' read -r _ text; do
+            printf '  %sfstab:%s %s\n' "$C_YELLOW" "$C_RESET" "$text"
+        done <<<"$lines"
+    fi
 
     module_end
 }
 
-# ------------------------------------------------------------
-# 启用
-# ------------------------------------------------------------
-resolved_enable() {
+# ============================================================
+# 2) 配置 zram
+# ============================================================
+swap_zram_enable() {
     require_root
 
-    if ! _resolved_have_systemd; then
-        module_begin "启用 systemd-resolved"
-        log_err "当前系统没有运行 systemd，无法使用 systemd-resolved。"
-        log_info "非 systemd 系统请用 unbound / dnsmasq 这类独立解析器。"
+    module_begin "配置 zram"
+
+    if ! [[ -d /run/systemd/system ]]; then
+        log_err "zram-generator 需要 systemd，当前系统未运行 systemd。"
         module_end
         return 1
     fi
 
-    module_begin "启用 systemd-resolved"
-
-    # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启解析服务
-    if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] \
-       && [[ ! -e "$RESOLVED_CONF_FILE" ]] && _resolved_probe_system; then
-        log_info "systemd-resolved 已经在运行，resolv.conf 已指向 stub，解析正常。"
-        log_info "无需重复启用；上游由本模块写入的 $RESOLVED_OUR_DROPIN 决定。"
-        log_info "要换上游请重新执行本功能并在第一步选择。"
+    local mem size
+    if ! mem="$(_swap_mem_mb)"; then
+        log_err "读不到 /proc/meminfo 里的 MemTotal，算不出 zram 大小。"
         module_end
-        return 0
+        return 1
     fi
+    size="$(_swap_zram_size_mb)"
 
-    # ---- 冲突 ----
-    local units=() pkgs=() u
-    while IFS= read -r u; do [[ -n "$u" ]] && units+=("$u"); done < <(_resolved_conflict_units)
-    local p
-    while IFS= read -r p; do [[ -n "$p" ]] && pkgs+=("$p"); done < <(_resolved_conflict_pkgs)
-
-    local removal=''
-    if ((${#pkgs[@]})); then
-        removal="$(_resolved_remove_simulate "${pkgs[@]}")"
-        local bad
-        if ! bad="$(_resolved_purge_guard "$removal")"; then
-            log_err "卸载预览里包含关键包「$bad」，已中止，未做任何修改。"
-            printf '%s\n' "$removal" | sed 's/^/    /'
-            module_end
-            return 1
-        fi
-    fi
-
-    local holders
-    holders="$(_resolved_port53_holders)"
-    if [[ -n "$holders" ]]; then
-        log_warn "53 端口被这些程序占用: $(printf '%s' "$holders" | tr '\n' ' ')"
-        log_warn "它们可能与 resolved 争抢 53 端口，启用后解析可能不稳定。"
-    fi
-
-    local nss_ok=1
-    _resolved_nss_ok || nss_ok=0
-
-    # ---- 可达性探测 ----
-    # 写进去之前先确认这些地址真的能解析，否则切换后必然解析失败，
-    # 只能靠看门狗回滚收场。
-    module_begin "探测上游 DNS"
-    local unreachable=() need_skip=0 probe_rc=0 ip
-    for ip in $(_resolved_upstream_dns); do
-        _resolved_probe_server "$ip"
-        probe_rc=$?
-        case "$probe_rc" in
-            0) log_ok "$ip 响应正常" ;;
-            2) need_skip=1; break ;;
-            *) log_warn "$ip 无响应"; unreachable+=("$ip") ;;
-        esac
-    done
-    if ((need_skip)); then
-        log_info "系统未装 dig/nslookup/host，跳过直连探测，改由应用后验证。"
-    elif ((${#unreachable[@]})); then
-        log_warn "以下 DNS 无响应: ${unreachable[*]}"
-        if ! confirm "仍要继续吗?" n; then
-            log_info "已取消，未做任何修改。"
-            module_end
-            return 0
-        fi
-    fi
-
-    # ---- 预览 ----
-    module_begin "启用 systemd-resolved · 确认"
     ui_section "当前状态"
-    ui_kv "服务" "$(_resolved_active && echo 运行中 || echo 未运行)"
-    ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
-    ui_kv "IPv4 / IPv6" "$(_resolved_has_ipv4 && echo 有 || echo 无) / $(_resolved_has_ipv6 && echo 有 || echo 无)"
-    ui_kv "服务商" "Cloudflare + Google（固定）"
+    ui_kv "物理内存" "${mem} MB"
+    ui_kv "将分配" "$(_swap_human_mb "$size")  (内存 ${mem} MB − 1 MB)"
+    ui_kv "优先级" "100（高于磁盘 swapfile）"
+    local devs
+    devs="$(_swap_zram_devices | tr '\n' ' ')"
+    ui_kv "当前 zram" "${devs:-无}"
 
-    ui_section "将写入的上游 DNS（明文）"
-    local d
-    for d in $(_resolved_upstream_dns); do
-        printf '  %s%s%s\n' "$C_BCYAN" "$d" "$C_RESET"
-    done
+    # ---- 预览：将清掉的全部 swap ----
+    local swap_rows=() fstab_rows=()
+    local entry type
+    while IFS=$'\t' read -r entry type; do
+        [[ -n "$entry" ]] && swap_rows+=("$entry|$type")
+    done < <(_swap_list_all_swaps)
+    local n text
+    while IFS=$'\t' read -r n text; do
+        [[ -n "$n" ]] && fstab_rows+=("$n|$text")
+    done < <(_swap_list_fstab_swaps)
 
-    ui_section "将执行"
-    printf '  1. 写入 %s\n' "$RESOLVED_OUR_DROPIN"
-    printf '  2. 启用并启动 systemd-resolved\n'
-    printf '  3. 把 %s 指向 stub-resolv.conf\n' "${RESOLV_CONF:-/etc/resolv.conf}"
-    printf '  4. 真实查询验证，失败自动回滚\n'
-
-    if ((${#units[@]})) || ((${#pkgs[@]})); then
-        ui_section "将停止并卸载的冲突服务"
-        for u in "${units[@]}"; do
-            printf '  %s-%s %s.service\n' "$C_RED" "$C_RESET" "$u"
+    ui_section "将关闭并移除的全部 swap（彻底切到 zram）"
+    if ((${#swap_rows[@]} == 0)); then
+        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+    else
+        for entry in "${swap_rows[@]}"; do
+            printf '  %s-%s %s（%s）\n' "$C_RED" "$C_RESET" "${entry%%|*}" "${entry#*|}"
         done
-        if ((${#pkgs[@]})); then
-            printf '\n'
-            ui_section "将卸载的软件包（含连带依赖）"
-            printf '%s\n' "$removal" | sed 's/^/  /'
-        fi
+        printf '  %s指向普通文件的条目，文件本身也会被删除。%s\n' "$C_DIM" "$C_RESET"
     fi
+
+    ui_section "将从 $SWAP_FSTAB 移除的条目"
+    if ((${#fstab_rows[@]} == 0)); then
+        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+    else
+        for entry in "${fstab_rows[@]}"; do
+            printf '  %s-%s 第 %s 行: %s\n' "$C_RED" "$C_RESET" "${entry%%|*}" "${entry#*|}"
+        done
+    fi
+
+    ui_section "将写入"
+    ui_kv "文件" "$SWAP_ZRAM_CONF"
+    _swap_zram_render "$size" | sed 's/^/  /'
 
     ui_section "将删除的配置（全新部署）"
-    local found_conf=0 cf
-    if [[ -e "$RESOLVED_CONF_FILE" ]]; then
-        found_conf=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$RESOLVED_CONF_FILE"
+    local found=0 f
+    if [[ -e "$SWAP_ZRAM_CONF" ]]; then
+        found=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$SWAP_ZRAM_CONF"
     fi
     shopt -s nullglob
-    for cf in "$RESOLVED_DROPIN_DIR"/*; do
-        [[ -f "$cf" ]] || continue
-        found_conf=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$cf"
+    for f in "$SWAP_ZRAM_CONF_D"/*; do
+        [[ -f "$f" ]] || continue
+        found=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
     done
     shopt -u nullglob
-    ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+    # 旧版本用它写 swappiness，与我们的新文件名并存会让取值取决于排序
+    if [[ -e "$SWAP_SYSCTL_LEGACY" ]]; then
+        found=1
+        printf '  %s-%s %s（旧版本文件）\n' "$C_RED" "$C_RESET" "$SWAP_SYSCTL_LEGACY"
+    fi
+    ((found)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+
+    ui_section "将同时设置"
+    printf '  %s*%s swappiness = %s（换出到内存盘比换出到磁盘便宜）\n' \
+        "$C_GREEN" "$C_RESET" "$SWAP_SWAPPINESS"
 
     ui_section "不会改动"
-    printf '  %s不启用 DoT，只走明文 53 端口%s\n' "$C_DIM" "$C_RESET"
-    printf '  %s%s 会改成指向 stub 的符号链接（原内容已快照）%s\n' \
-        "$C_DIM" "${RESOLV_CONF:-/etc/resolv.conf}" "$C_RESET"
-    if ((!nss_ok)); then
-        printf '\n'
-        log_warn "nsswitch.conf 的 hosts 行没有 resolve，普通程序不会走 resolved。"
-        log_info "启用后仍需把 nsswitch 的 hosts 行加上 resolve，否则查询会绕过它。"
-    fi
+    printf '  %s不卸载任何软件包，不动分区表%s\n' "$C_DIM" "$C_RESET"
+    printf '  %sswap 分区只 swapoff、不删除分区本身%s\n' "$C_DIM" "$C_RESET"
+    printf '\n  %s清理期间到 zram 生效前，系统没有 swap 可用。%s\n' \
+        "$C_DIM" "$C_RESET"
 
     printf '\n'
-    log_warn "启用后若解析失败，症状是「能 ping IP 但打不开网页」，请留意。"
-    if ! confirm "确认启用?" n; then
+    if ! confirm "确认配置 zram?" n; then
         log_info "已取消，未做任何修改。"
         module_end
         return 0
     fi
 
     # ---- 快照 + 看门狗 ----
-    module_begin "启用 systemd-resolved · 执行"
-    if ! _resolved_snapshot; then
+    module_begin "配置 zram · 执行"
+    if ! _swap_snapshot; then
         log_err "无法保存现场快照，为安全起见不做任何修改。"
         module_end
         return 1
     fi
-    log_ok "现场已保存到 $RESOLVED_STATE_DIR"
+    log_ok "现场已保存到 $SWAP_STATE_DIR"
 
-    # 从改第一个文件起就有解析中断的风险，看门狗必须在动手前就挂上
-    if ! _resolved_watchdog_arm; then
+    if ! _swap_watchdog_arm; then
         log_err "无法启动自动回滚看门狗，为避免失联不做任何修改。"
-        _resolved_watchdog_cleanup
+        _swap_watchdog_cleanup
         module_end
         return 1
     fi
 
-    # ---- 1. 安装（如果需要）----
-    if ! _resolved_installed; then
-        ui_section "安装 systemd-resolved"
-        pkg_refresh >/dev/null 2>&1 || true
-        if ! pkg_install systemd-resolved; then
-            log_err "安装 systemd-resolved 失败，正在回滚..."
-            _resolved_watchdog_cleanup
-            _resolved_rollback
+    # ---- 1. 安装 zram-generator ----
+    if ! _swap_zram_generator_present; then
+        ui_section "安装 systemd-zram-generator"
+        case "$DISTRO_FAMILY" in
+            debian|rhel) pkg_install systemd-zram-generator || true ;;
+            *) log_warn "当前发行版不支持自动安装 systemd-zram-generator。" ;;
+        esac
+        if ! _swap_zram_generator_present; then
+            log_err "安装后仍找不到 zram-generator，正在回滚..."
+            _swap_watchdog_cleanup
+            _swap_rollback
             module_end
             return 1
         fi
-        if ! _resolved_installed; then
-            log_err "安装后仍找不到 resolvectl，正在回滚..."
-            _resolved_watchdog_cleanup
-            _resolved_rollback
-            module_end
-            return 1
+        log_ok "已安装 systemd-zram-generator"
+    fi
+
+    # ---- 2. 清掉所有 swap ----
+    # 顺序上放在写 zram 配置之前：先腾空，再用新配置建 zram。
+    # 中途失败会由看门狗回滚，把 swapfile 与 fstab 条目补回去。
+    ui_section "清空所有 swap"
+    if ! _swap_clear_all; then
+        log_err "清理 swap 未能全部完成，正在回滚..."
+        _swap_watchdog_cleanup
+        _swap_rollback
+        module_end
+        return 1
+    fi
+    log_ok "已清空全部 swap。"
+
+    # ---- 3. 清空并写入配置 ----
+    ui_section "写入配置"
+    files_clear_dir "$SWAP_ZRAM_CONF_D" "$SWAP_ZRAM_CONF"
+    if ! _swap_write_conf; then
+        log_err "写入 $SWAP_ZRAM_CONF 失败，正在回滚..."
+        _swap_watchdog_cleanup
+        _swap_rollback
+        module_end
+        return 1
+    fi
+    log_ok "已写入 $SWAP_ZRAM_CONF"
+
+    if ! _swap_write_sysctl; then
+        log_err "写入 $SWAP_SYSCTL_CONF 失败，正在回滚..."
+        _swap_watchdog_cleanup
+        _swap_rollback
+        module_end
+        return 1
+    fi
+    # 旧版本的文件一并清掉，避免与新文件并存（快照里已备份，回滚会放回）
+    if [[ -e "$SWAP_SYSCTL_LEGACY" ]]; then
+        if rm -f "$SWAP_SYSCTL_LEGACY"; then
+            log_ok "已移除旧配置文件 $SWAP_SYSCTL_LEGACY"
+        else
+            log_warn "移除 $SWAP_SYSCTL_LEGACY 失败，请手动删除"
         fi
-        log_ok "已安装 systemd-resolved"
     fi
+    log_ok "已写入 $SWAP_SYSCTL_CONF"
 
-    # ---- 2. 清空原有配置，再写我们那一份 ----
-    # 全新部署语义：主配置与 drop-in 目录下的所有文件都删掉，只留
-    # $RESOLVED_OUR_DROPIN。保留主配置的话，它的 DNS= 会被 drop-in
-    # 覆盖（同名键后者胜），但其它键会继续生效，等于配置来自两处，
-    # 排查时很难判断到底以谁为准。
-    ui_section "清空并写入配置"
-    rm -f "$RESOLVED_CONF_FILE" 2>/dev/null || true
-    files_clear_dir "$RESOLVED_DROPIN_DIR"
-    log_ok "已清空 $RESOLVED_CONF_FILE 与 $RESOLVED_DROPIN_DIR"
-
-    local dns
-    dns="$(_resolved_upstream_dns | tr '\n' ' ')"
-    dns="${dns% }"
-    if ! _resolved_write_dropin "$dns"; then
-        log_err "写入 $RESOLVED_OUR_DROPIN 失败，正在回滚..."
-        _resolved_watchdog_cleanup
-        _resolved_rollback
-        module_end
-        return 1
+    # ---- 4. 生成并启用设备 ----
+    ui_section "生成 zram 设备"
+    # generator 在 daemon-reload 时运行，把配置变成 systemd-zram-setup@zram0.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if ! systemctl start systemd-zram-setup@zram0.service >/dev/null 2>&1; then
+        # 设备可能已在运行，start 一个已完成的 oneshot 不算失败
+        log_debug "systemd-zram-setup@zram0.service 启动返回非零，继续验证"
     fi
-    log_ok "已写入上游 DNS: $dns"
-
-    # ---- 3. 启用并启动 ----
-    ui_section "启动服务"
-    systemctl enable systemd-resolved >/dev/null 2>&1 || true
-    # 用 enable + restart，不用 enable --now：包安装过程可能已把服务拉起，
-    # --now 对已在跑的服务不会重启，刚写的 drop-in 就加载不进去。
-    if ! systemctl restart systemd-resolved 2>/dev/null; then
-        log_err "启动 systemd-resolved 失败，正在回滚..."
-        _resolved_watchdog_cleanup
-        _resolved_rollback
-        module_end
-        return 1
-    fi
-    log_ok "服务已启动"
-
-    # ---- 4. 切换 resolv.conf ----
-    # 先确认 stub 文件真的生成了再切链接，否则会得到一个悬空链接，
-    # 所有 DNS 查询瞬间失败。
-    local i
-    for ((i = 0; i < 20; i++)); do
-        [[ -s "$RESOLVED_STUB" ]] && break
-        sleep 0.5
-    done
-    if [[ ! -s "$RESOLVED_STUB" ]]; then
-        log_err "没有生成 $RESOLVED_STUB，正在回滚..."
-        _resolved_watchdog_cleanup
-        _resolved_rollback
-        module_end
-        return 1
-    fi
-
-    ui_section "切换 resolv.conf"
-    if ! _resolved_link_resolv "$RESOLVED_STUB"; then
-        log_err "写入 ${RESOLV_CONF:-/etc/resolv.conf} 失败，正在回滚..."
-        _resolved_watchdog_cleanup
-        _resolved_rollback
-        module_end
-        return 1
-    fi
-    log_ok "已指向 $RESOLVED_STUB"
+    sysctl --system >/dev/null 2>&1 || true
 
     # ---- 5. 验证 ----
-    ui_section "验证解析"
-    local why=''
-    if ! why="$(_resolved_verify)"; then
+    local why='' i
+    for ((i = 0; i < 20; i++)); do
+        if why="$(_swap_verify)"; then break; fi
+        sleep 0.5
+    done
+
+    if ! _swap_verify >/dev/null 2>&1; then
         log_err "验证未通过（$why），正在回滚..."
-        _resolved_watchdog_cleanup
-        _resolved_rollback
+        log_info "排查: systemctl status systemd-zram-setup@zram0.service"
+        log_info "      zramctl"
+        _swap_watchdog_cleanup
+        _swap_rollback
         module_end
         return 1
     fi
-    log_ok "解析正常，systemd-resolved 已接管。"
+    log_ok "zram 已生效。"
 
-    # ---- 6. 卸载冲突服务 ----
-    if ((${#units[@]})) || ((${#pkgs[@]})); then
-        ui_section "移除冲突服务"
-        for u in "${units[@]}"; do
-            if systemctl stop "$u.service" >/dev/null 2>&1; then
-                log_ok "已停止 $u"
-            fi
-            systemctl disable "$u.service" >/dev/null 2>&1 || true
-        done
-        if ((${#pkgs[@]})); then
-            case "$DISTRO_FAMILY" in
-                debian)
-                    DEBIAN_FRONTEND=noninteractive apt-get remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
-                        || { log_err "卸载失败，正在回滚..."; _resolved_watchdog_cleanup; _resolved_rollback; module_end; return 1; }
-                    ;;
-                rhel)
-                    dnf remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
-                        || { log_err "卸载失败，正在回滚..."; _resolved_watchdog_cleanup; _resolved_rollback; module_end; return 1; }
-                    ;;
-                *)
-                    log_warn "当前发行版不支持自动卸载，请手动移除: ${pkgs[*]}"
-                    ;;
-            esac
-            log_ok "已卸载: ${pkgs[*]}"
-        fi
+    ui_section "当前状态"
+    _swap_show_table
 
-        # 卸载可能把刚验证过的解析链路弄坏，必须再验一次
-        local post=''
-        if ! post="$(_resolved_verify)"; then
-            log_err "卸载冲突服务后验证失败（$post），正在回滚..."
-            _resolved_watchdog_cleanup
-            _resolved_rollback
-            module_end
-            return 1
-        fi
-        log_ok "卸载后复验通过。"
-    fi
-
-    # ---- 7. 确认 ----
-    ui_section "确认解析"
+    # ---- 6. 确认 ----
+    ui_section "确认"
     printf '\n'
-    log_warn "请立刻在另一个窗口测试: getent hosts example.com / 打开网页。"
-    log_warn "若 ${RESOLVED_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚。"
+    log_warn "请确认: free -h / zramctl 输出正常。"
+    log_warn "若 ${SWAP_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚。"
     printf '\n'
-    if confirm "解析是否正常？" y; then
-        _resolved_watchdog_confirm
-        _resolved_watchdog_cleanup
+    if confirm "swap 是否正常？" y; then
+        _swap_watchdog_confirm
+        _swap_watchdog_cleanup
         log_ok "已确认，看门狗已撤销。"
     else
         log_info "正在立即回滚（不等看门狗）..."
-        _resolved_watchdog_cleanup
-        _resolved_rollback
+        _swap_watchdog_cleanup
+        _swap_rollback
         module_end
         return 1
     fi
 
-    ui_section "完成"
-    ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
-    ui_kv "上游 DNS" "$(_resolved_upstream_dns | tr '\n' ' ' | sed 's/ *$//')"
-    ui_kv "传输方式" "明文 53（未启用 DoT）"
-    if ! _resolved_nss_ok; then
-        printf '\n'
-        log_warn "nsswitch.conf 里没有 resolve，普通程序仍不会使用 systemd-resolved。"
-        log_info "请手动在 /etc/nsswitch.conf 的 hosts 行加入 resolve。"
+    local sw
+    sw="$(sysctl -n vm.swappiness 2>/dev/null)"
+    if [[ "$sw" == "$SWAP_SWAPPINESS" ]]; then
+        log_ok "vm.swappiness = $sw"
+    else
+        log_warn "vm.swappiness 实际是 ${sw:-未知}，不是 $SWAP_SWAPPINESS —— 有更高优先级的配置盖住了它。"
+        log_info "排查: sysctl -n vm.swappiness; grep -rn swappiness /etc/sysctl.conf /etc/sysctl.d/"
     fi
-    ui_kv "清除本工具配置" "rm -f $RESOLVED_OUR_DROPIN"
+
     module_end
 }
 
-menu_resolved() {
+
+menu_swap() {
     local items=(
         "状态查看"
-        "启用 systemd-resolved"
+        "配置 zram"
     )
-    local fns=(resolved_status resolved_enable)
-    run_submenu "systemd-resolved" items fns
+    local fns=(swap_status swap_zram_enable)
+    run_submenu "Swap 管理" items fns
 }
 
-register_module "resolved" "DNS 解析" "menu_resolved" "启用 systemd-resolved"
+register_module "swap" "交换空间" "menu_swap" "zram"
+
+
+# ════════════════════════════════════════════════════════════
+#  ↓↓↓ 内联自 modules/08-tools.sh
+# ════════════════════════════════════════════════════════════
+# ============================================================
+# 模块: 常用工具
+# id: tools
+#
+# 一律使用各软件厂商的官方源，不走发行版自带仓库、不走第三方镜像。
+# 厂商提供官方一键脚本的用脚本，没有的走官方 apt 源手动配置：
+#   Docker     → get.docker.com 官方脚本
+#   Speedtest  → packagecloud 官方脚本（Ookla 指定的方式）
+#   gh         → cli.github.com 官方源
+#   nginx 主线 → nginx.org 官方源
+# ============================================================
+
+APT_KEYRINGS_DIR="${APT_KEYRINGS_DIR:-/etc/apt/keyrings}"
+APT_SOURCES_DIR="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
+# nginx.org 官方文档用的是这个路径（不是 /etc/apt/keyrings）
+NGINX_KEYRING="${NGINX_KEYRING:-/usr/share/keyrings/nginx-archive-keyring.gpg}"
+
+# ------------------------------------------------------------
+# 通用辅助
+# ------------------------------------------------------------
+_tool_installed() {
+    dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'
+}
+
+_tool_version() {
+    dpkg-query -W -f='${Version}' "$1" 2>/dev/null
+}
+
+# 下载并安装 apt 签名密钥
+#   $1 = URL
+#   $2 = 目标路径
+#   $3 = 传 "armor" 表示下载的是 ASCII 装甲公钥，需要 gpg --dearmor
+#
+# apt 的 signed-by 只认二进制 keyring，ASCII 装甲必须转换，
+# 否则会报 "does not contain a valid OpenPGP public key"。
+_apt_key_install() {
+    local url="$1" dest="$2" armor="${3:-}"
+    local tmp
+
+    tmp="$(mktemp)"
+    log_info "下载密钥: $url"
+    if ! curl -fsSL --max-time 60 "$url" -o "$tmp"; then
+        log_err "密钥下载失败"
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ ! -s "$tmp" ]]; then
+        log_err "密钥内容为空"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    mkdir -p "$(dirname "$dest")" || { rm -f "$tmp"; return 1; }
+
+    if [[ "$armor" == "armor" ]]; then
+        if ! gpg --dearmor <"$tmp" >"$dest" 2>/dev/null; then
+            log_err "密钥格式转换失败，可能不是有效的 ASCII PGP 公钥"
+            rm -f "$tmp" "$dest"
+            return 1
+        fi
+    else
+        install -m 0644 "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+    fi
+    chmod 0644 "$dest" 2>/dev/null
+
+    rm -f "$tmp"
+    log_ok "密钥已安装: $dest"
+    return 0
+}
+
+# 写入 apt 源文件
+_apt_repo_install() {
+    local file="$1" line="$2"
+    mkdir -p "$(dirname "$file")" || return 1
+    if ! printf '%s\n' "$line" >"$file"; then
+        log_err "写入源文件失败: $file"
+        return 1
+    fi
+    log_ok "源已添加: $file"
+    return 0
+}
+
+# 按脚本自己声明的 shebang 选解释器。
+#
+# 不能一律用 sh：Debian 的 /bin/sh 是 dash，而厂商脚本基本都是 bash 脚本
+# （packagecloud 的脚本第 60 行是 [[ ( -z "$os" ) && ( -z "$dist" ) ]]，
+# dash 直接报 "Syntax error: word unexpected"）。厂商给出的安装命令也都是
+# curl ... | sudo bash，跟着 shebang 走才和它们一致。
+#
+# 认不出 shebang、或解释器不在时退回 sh。
+_script_interpreter() {
+    local file="$1" line rest interp parts
+
+    IFS= read -r line <"$file" 2>/dev/null || true
+    [[ "$line" == '#!'* ]] || { printf 'sh'; return; }
+
+    rest="${line#\#!}"
+    rest="${rest#"${rest%%[![:space:]]*}"}"     # 去掉 #! 之后的前导空白
+    read -ra parts <<<"$rest"
+    interp="${parts[0]:-}"
+
+    # #!/usr/bin/env bash → 取 env 后面的那个命令名
+    if [[ "${interp##*/}" == "env" && ${#parts[@]} -gt 1 ]]; then
+        interp="${parts[1]}"
+    fi
+
+    if [[ "$interp" == /* ]]; then
+        [[ -x "$interp" ]] && { printf '%s' "$interp"; return; }
+    elif [[ -n "$interp" ]] && have_cmd "$interp"; then
+        printf '%s' "$interp"
+        return
+    fi
+
+    printf 'sh'
+}
+
+# 下载并执行厂商提供的官方安装脚本。
+# 先落盘再执行，而不是 curl | sh —— 这样能检查下载是否成功、
+# 内容是否为空，执行失败也能拿到真实退出码。
+_run_official_script() {
+    local url="$1"
+    local tmp rc=0 interp
+
+    tmp="$(mktemp)"
+    log_info "下载官方脚本: $url"
+    if ! curl -fsSL --max-time 120 "$url" -o "$tmp"; then
+        log_err "脚本下载失败"
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ ! -s "$tmp" ]]; then
+        log_err "脚本内容为空"
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! head -c 64 "$tmp" | grep -qE '^#!|^#'; then
+        log_err "下载的内容不像 shell 脚本，已中止"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    interp="$(_script_interpreter "$tmp")"
+    log_info "执行中（解释器 ${interp##*/}，输出可能较长）..."
+    "$interp" "$tmp" || rc=$?
+    rm -f "$tmp"
+
+    if (( rc != 0 )); then
+        log_err "官方脚本以退出码 $rc 结束"
+        return 1
+    fi
+    return 0
+}
+
+# ============================================================
+# Docker —— 官方一键脚本
+# ============================================================
+tools_docker() {
+    require_root
+
+    module_begin "安装 Docker"
+    ui_kv "安装方式" "官方一键脚本"
+    ui_kv "脚本地址" "https://get.docker.com"
+    if _tool_installed docker-ce; then
+        ui_kv "当前版本" "$(_tool_version docker-ce)"
+    else
+        ui_kv "当前版本" "未安装"
+    fi
+
+    ui_section "说明"
+    printf '  %s该脚本会添加 Docker 官方源并安装：%s\n' "$C_DIM" "$C_RESET"
+    printf '  %sdocker-ce / containerd.io / buildx / compose 插件%s\n' "$C_DIM" "$C_RESET"
+    printf '\n'
+    log_warn "Docker 官方脚本自述「not recommended for production environments」，"
+    log_warn "生产环境更推荐手动配置官方源后安装。此处按你的要求使用一键脚本。"
+
+    printf '\n'
+    if ! confirm "确认安装?" n; then
+        log_info "已取消。"
+        module_end
+        return 0
+    fi
+
+    if _tool_installed docker-ce; then
+        if ! confirm "已装版本 $(_tool_version docker-ce)，继续会执行升级。继续?" n; then
+            log_info "已取消。"
+            module_end
+            return 0
+        fi
+    fi
+
+    if ! _run_official_script "https://get.docker.com"; then
+        log_err "Docker 安装失败。"
+        log_info "可手动执行查看详情: curl -fsSL https://get.docker.com | sh"
+        module_end
+        return 1
+    fi
+
+    # 脚本在部分情况下只加源不装包，这里补一刀
+    if ! _tool_installed docker-ce; then
+        log_info "脚本未完成安装，尝试从官方源安装 ..."
+        pkg_refresh || true
+        pkg_install docker-ce docker-ce-cli containerd.io || true
+    fi
+
+    ui_section "验证"
+    if have_cmd docker; then
+        log_ok "已安装: $(docker --version 2>/dev/null)"
+        if have_cmd systemctl && systemctl is-active --quiet docker 2>/dev/null; then
+            log_ok "docker 服务运行中"
+        else
+            log_warn "docker 服务未运行，可执行: systemctl enable --now docker"
+        fi
+    else
+        log_err "安装后未找到 docker 命令，请检查上面的输出。"
+        module_end
+        return 1
+    fi
+
+    module_end
+}
+
+# ============================================================
+# GitHub CLI (gh) —— 官方源
+# ============================================================
+tools_gh() {
+    require_root
+
+    local keyring="$APT_KEYRINGS_DIR/githubcli-archive-keyring.gpg"
+    local list="$APT_SOURCES_DIR/github-cli.list"
+    local arch
+    arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+
+    module_begin "安装 GitHub CLI"
+    ui_kv "安装方式" "官方 apt 源"
+    ui_kv "仓库" "https://cli.github.com/packages"
+    ui_kv "密钥" "$keyring"
+    if _tool_installed gh; then
+        ui_kv "当前版本" "$(_tool_version gh)"
+    else
+        ui_kv "当前版本" "未安装"
+    fi
+
+    printf '\n'
+    if _tool_installed gh && ! confirm "gh 已安装，继续会升级。继续?" n; then
+        log_info "已取消。"
+        module_end
+        return 0
+    fi
+    if ! _tool_installed gh && ! confirm "确认安装?" n; then
+        log_info "已取消。"
+        module_end
+        return 0
+    fi
+
+    _apt_key_install "https://cli.github.com/packages/githubcli-archive-keyring.gpg" "$keyring" \
+        || { module_end; return 1; }
+    # 这个 key 是二进制格式，不需要 dearmor
+    _apt_repo_install "$list" \
+        "deb [arch=$arch signed-by=$keyring] https://cli.github.com/packages stable main" \
+        || { module_end; return 1; }
+
+    pkg_refresh || true
+    if ! pkg_install gh; then
+        log_err "gh 安装失败。"
+        module_end
+        return 1
+    fi
+
+    ui_section "验证"
+    if have_cmd gh; then
+        log_ok "已安装: $(gh --version 2>/dev/null | head -1)"
+    else
+        log_err "安装后未找到 gh 命令。"
+        module_end
+        return 1
+    fi
+
+    module_end
+}
+
+# ============================================================
+# nginx 主线版 —— nginx.org 官方源
+# ============================================================
+tools_nginx() {
+    require_root
+
+    local keyring="$NGINX_KEYRING"
+    local list="$APT_SOURCES_DIR/nginx.list"
+    local codename="${DISTRO_CODENAME:-}"
+
+    if [[ -z "$codename" ]] && have_cmd lsb_release; then
+        codename="$(lsb_release -sc 2>/dev/null)"
+    fi
+    if [[ -z "$codename" ]]; then
+        module_begin "安装 nginx 主线版"
+        log_err "无法确定系统代号，已中止。"
+        module_end
+        return 1
+    fi
+
+    module_begin "安装 nginx 主线版"
+    ui_kv "安装方式" "nginx.org 官方源"
+    ui_kv "仓库" "http://nginx.org/packages/mainline/debian"
+    ui_kv "系统代号" "$codename"
+    ui_kv "密钥" "$keyring"
+
+    if _tool_installed nginx; then
+        ui_kv "当前版本" "$(_tool_version nginx)"
+    else
+        ui_kv "当前版本" "未安装"
+    fi
+
+    # nginx.org 的包名也叫 nginx，会顶掉发行版自带的那个，
+    # 两者配置文件布局不同，直接覆盖容易留下不一致的配置。
+    if _tool_installed nginx && ! _tool_version nginx | grep -q '~'; then
+        printf '\n'
+        log_warn "检测到已安装的可能是发行版自带的 nginx（版本 $(_tool_version nginx)）。"
+        log_warn "nginx.org 的包会替换它，且配置目录布局不同。"
+        log_info "更稳妥的做法是先备份并卸载: apt-get purge nginx nginx-common"
+    fi
+
+    printf '\n'
+    if ! confirm "确认安装?" n; then
+        log_info "已取消。"
+        module_end
+        return 0
+    fi
+
+    # nginx.org 发布的是 ASCII 装甲公钥，必须 dearmor
+    _apt_key_install "https://nginx.org/keys/nginx_signing.key" "$keyring" armor \
+        || { module_end; return 1; }
+    _apt_repo_install "$list" \
+        "deb [signed-by=$keyring] http://nginx.org/packages/mainline/debian $codename nginx" \
+        || { module_end; return 1; }
+
+    pkg_refresh || true
+    if ! pkg_install nginx; then
+        log_err "nginx 安装失败。"
+        module_end
+        return 1
+    fi
+
+    ui_section "验证"
+    if have_cmd nginx; then
+        log_ok "已安装: $(nginx -v 2>&1)"
+        local ver
+        ver="$(_tool_version nginx)"
+        if [[ "$ver" == *"~"* ]]; then
+            log_ok "来源确认: nginx.org 官方源（版本号含 ~${codename}）"
+        else
+            log_warn "版本号 $ver 不像 nginx.org 的包，请确认来源。"
+        fi
+    else
+        log_err "安装后未找到 nginx 命令。"
+        module_end
+        return 1
+    fi
+
+    module_end
+}
+
+# ============================================================
+# Speedtest CLI —— Ookla 官方源
+# ============================================================
+tools_speedtest() {
+    require_root
+
+    local script_url="https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh"
+
+    module_begin "安装 Speedtest CLI"
+    ui_kv "安装方式" "官方源（packagecloud 脚本）"
+    ui_kv "脚本地址" "$script_url"
+    if _tool_installed speedtest; then
+        ui_kv "当前版本" "$(_tool_version speedtest)"
+    else
+        ui_kv "当前版本" "未安装"
+    fi
+
+    ui_section "说明"
+    printf '  %s该脚本仅添加 Ookla 官方源并安装签名密钥，%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s之后从这里安装 speedtest 包。%s\n' "$C_DIM" "$C_RESET"
+
+    printf '\n'
+    if _tool_installed speedtest \
+       && ! confirm "speedtest 已安装，继续会重新添加官方源并升级。继续?" n; then
+        log_info "已取消。"
+        module_end
+        return 0
+    fi
+    if ! _tool_installed speedtest && ! confirm "确认安装?" n; then
+        log_info "已取消。"
+        module_end
+        return 0
+    fi
+
+    if ! _run_official_script "$script_url"; then
+        log_err "添加官方源失败。"
+        module_end
+        return 1
+    fi
+
+    pkg_refresh || true
+    if ! pkg_install speedtest; then
+        log_err "speedtest 安装失败。"
+        log_info "注意：包名是 speedtest（Ookla 官方），不是 Debian 的 speedtest-cli。"
+        module_end
+        return 1
+    fi
+
+    ui_section "验证"
+    if have_cmd speedtest; then
+        log_ok "已安装: $(speedtest --version 2>/dev/null | head -1)"
+    else
+        log_err "安装后未找到 speedtest 命令。"
+        module_end
+        return 1
+    fi
+
+    module_end
+}
+
+menu_tools() {
+    local items=(
+        "Docker"
+        "GitHub CLI"
+        "nginx 主线版"
+        "Speedtest"
+    )
+    local fns=(tools_docker tools_gh tools_nginx tools_speedtest)
+    run_submenu "常用工具" items fns
+}
+
+register_module "tools" "常用工具" "menu_tools" "Docker / gh / nginx / 测速"
 
 
 # ════════════════════════════════════════════════════════════

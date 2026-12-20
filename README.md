@@ -3,8 +3,8 @@
 纯 Bash 交互式 Linux 初始化 / 配置工具。零依赖，任何 Linux 发行版都能跑。
 
 > 滚动更新，不带版本号：`install.sh` 始终由 `main` 分支的源码构建，
-> 用户每次运行拉到的就是最新版。系统信息 / 系统更新 / 常用工具 / 网络设置 /
-> Swap / 时间与时区 / systemd-networkd / systemd-resolved 八个模块。
+> 用户每次运行拉到的就是最新版。系统信息 / 系统镜像 / 网络管理 / 网络设置 /
+> DNS 解析 / 时间与时区 / 交换空间 / 常用工具 八个模块。
 
 ## 特性
 
@@ -83,13 +83,13 @@ linux/
 │   └── registry.sh      # 模块注册表 + 主菜单循环
 ├── modules/
 │   ├── 01-system.sh     # 系统信息
-│   ├── 02-update.sh     # 系统更新
-│   ├── 03-tools.sh      # 常用工具（Docker / gh / nginx / 测速）
+│   ├── 02-update.sh     # 系统镜像
+│   ├── 03-networkd.sh   # 启用 systemd-networkd（带自动回滚）
 │   ├── 04-network.sh    # 网络设置（BBR / 内核网络参数）
-│   ├── 05-swap.sh       # Swap 管理（zram，彻底替换 swapfile）
+│   ├── 05-resolved.sh   # 启用 systemd-resolved（带自动回滚）
 │   ├── 06-time.sh       # 时间与时区（时区设置 / timesyncd 校时）
-│   ├── 07-networkd.sh   # 启用 systemd-networkd（带自动回滚）
-│   └── 08-resolved.sh   # 启用 systemd-resolved（带自动回滚）
+│   ├── 07-swap.sh       # 交换空间（zram）
+│   └── 08-tools.sh      # 常用工具（Docker / gh / nginx / 测速）
 └── .shellcheckrc        # shellcheck 配置（多文件 source 架构的误报屏蔽）
 ```
 

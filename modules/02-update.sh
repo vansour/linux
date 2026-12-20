@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# 模块: 系统更新
+# 模块: 系统镜像
 # id: update
 # ============================================================
 
@@ -10,16 +10,19 @@
 # ------------------------------------------------------------
 MIRROR_NAMES=(
     "Debian 官方源"
+    "CDN（AWS）"
     "中科大 USTC"
     "清华 TUNA"
 )
 MIRROR_DEB=(
     "http://deb.debian.org/debian"
+    "http://cdn-aws.deb.debian.org/debian"
     "http://mirrors.ustc.edu.cn/debian"
     "http://mirrors.tuna.tsinghua.edu.cn/debian"
 )
 MIRROR_SEC=(
     "http://deb.debian.org/debian-security"
+    "http://cdn-aws.deb.debian.org/debian-security"
     "http://mirrors.ustc.edu.cn/debian-security"
     "http://mirrors.tuna.tsinghua.edu.cn/debian-security"
 )
@@ -187,7 +190,7 @@ _validate_sources() {
 deb_mirror_switch() {
     # 只支持 Debian 本体：Ubuntu 等衍生版包结构不同，套用会炸
     if [[ "${DISTRO_ID:-}" != "debian" ]]; then
-        module_begin "更换镜像源"
+        module_begin "系统镜像"
         log_err "此功能仅支持 Debian，当前系统是 $DISTRO_NAME。"
         log_info "衍生版（Ubuntu 等）的仓库结构与 Debian 不同，套用会破坏 apt。"
         module_end
@@ -199,7 +202,7 @@ deb_mirror_switch() {
     local codename
     codename="$(_debian_codename)"
     if [[ -z "$codename" ]]; then
-        module_begin "更换镜像源"
+        module_begin "系统镜像"
         log_err "无法确定系统代号（codename），已中止。"
         log_info "可手动确认 /etc/os-release 里的 VERSION_CODENAME。"
         module_end
@@ -212,7 +215,7 @@ deb_mirror_switch() {
         items+=("${MIRROR_NAMES[i]}|${MIRROR_DEB[i]}")
     done
 
-    module_begin "更换镜像源"
+    module_begin "系统镜像"
     ui_kv "系统" "$DISTRO_NAME $DISTRO_VERSION"
     ui_kv "代号" "$codename"
     ui_kv "目标文件" "$DEBIAN_SOURCES_FILE"
@@ -319,7 +322,7 @@ menu_update() {
         "更换镜像源"
     )
     local fns=(deb_mirror_switch)
-    run_submenu "系统更新" items fns
+    run_submenu "系统镜像" items fns
 }
 
-register_module "update" "系统更新" "menu_update" "Debian 镜像源切换"
+register_module "update" "系统镜像" "menu_update" "Debian 镜像源切换"
