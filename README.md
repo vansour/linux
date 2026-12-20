@@ -4,7 +4,7 @@
 
 > 滚动更新，不带版本号：`install.sh` 始终由 `main` 分支的源码构建，
 > 用户每次运行拉到的就是最新版。系统信息 / 系统镜像 / 网络管理 / 网络设置 /
-> DNS 解析 / 时间与时区 / 交换空间 / 常用工具 八个模块。
+> DNS 解析 / 时间时区 / 交换空间 / 常用工具 八个模块。
 
 ## 特性
 
@@ -87,7 +87,7 @@ linux/
 │   ├── 03-networkd.sh   # 启用 systemd-networkd（带自动回滚）
 │   ├── 04-network.sh    # 网络设置（BBR / 内核网络参数）
 │   ├── 05-resolved.sh   # 启用 systemd-resolved（带自动回滚）
-│   ├── 06-time.sh       # 时间与时区（时区设置 / timesyncd 校时）
+│   ├── 06-time.sh       # 时间时区（时区设置 / timesyncd 校时）
 │   ├── 07-swap.sh       # 交换空间（zram）
 │   └── 08-tools.sh      # 常用工具（Docker / gh / nginx / 测速）
 └── .shellcheckrc        # shellcheck 配置（多文件 source 架构的误报屏蔽）

@@ -3627,7 +3627,7 @@ register_module "resolved" "DNS 解析" "menu_resolved" "启用 systemd-resolved
 #  ↓↓↓ 内联自 modules/06-time.sh
 # ════════════════════════════════════════════════════════════
 # ============================================================
-# 模块: 时间与时区
+# 模块: 时间时区
 # id: time
 #
 # 两件事：把系统时区设对（改的是「怎么看时间」），把系统时钟校准
@@ -5385,10 +5385,10 @@ menu_time() {
         "立即校时"
     )
     local fns=(time_status time_set_tz time_ntp_on time_ntp_off time_ntp_sync)
-    run_submenu "时间与时区" items fns
+    run_submenu "时间时区" items fns
 }
 
-register_module "time" "时间与时区" "menu_time" "时区设置 / NTP 自动校时"
+register_module "time" "时间时区" "menu_time" "时区设置 / NTP 自动校时"
 
 
 # ════════════════════════════════════════════════════════════
