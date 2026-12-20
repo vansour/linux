@@ -890,4 +890,4 @@ menu_resolved() {
     run_submenu "systemd-resolved" items fns
 }
 
-register_module "resolved" "systemd-resolved" "menu_resolved" "DNS 解析 / 上游选择"
+register_module "resolved" "systemd-resolved" "menu_resolved" "DNS 解析（固定 CF + Google）"
