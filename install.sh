@@ -1051,24 +1051,9 @@ register_module "system" "系统信息" "menu_system" "查看系统状态"
 # Debian 镜像源定义（统一走 http）
 # 三个数组下标一一对应
 # ------------------------------------------------------------
-MIRROR_NAMES=(
-    "Debian 官方源"
-    "CDN（AWS）"
-    "中科大 USTC"
-    "清华 TUNA"
-)
-MIRROR_DEB=(
-    "http://deb.debian.org/debian"
-    "http://cdn-aws.deb.debian.org/debian"
-    "http://mirrors.ustc.edu.cn/debian"
-    "http://mirrors.tuna.tsinghua.edu.cn/debian"
-)
-MIRROR_SEC=(
-    "http://deb.debian.org/debian-security"
-    "http://cdn-aws.deb.debian.org/debian-security"
-    "http://mirrors.ustc.edu.cn/debian-security"
-    "http://mirrors.tuna.tsinghua.edu.cn/debian-security"
-)
+MIRROR_NAME="AWS CDN"
+MIRROR_DEB="http://cdn-aws.deb.debian.org/debian"
+MIRROR_SEC="http://cdn-aws.deb.debian.org/debian-security"
 
 # apt 配置目录。留出变量是为了能在 chroot / 容器 / 测试里改指向
 APT_CONF_DIR="${APT_CONF_DIR:-/etc/apt}"
@@ -1157,8 +1142,8 @@ _list_debian_source_files() {
 # 生成 debian.sources 内容
 # ------------------------------------------------------------
 _render_debian_sources() {
-    local idx="$1" codename="$2"
-    local deb="${MIRROR_DEB[idx]}" sec="${MIRROR_SEC[idx]}"
+    local codename="$1"
+    local deb="$MIRROR_DEB" sec="$MIRROR_SEC"
     local suites="$codename $codename-updates $codename-backports"
     local sec_suite="$codename-security"
 
@@ -1252,19 +1237,11 @@ deb_mirror_switch() {
         return 1
     fi
 
-    # ---- 选镜像 ----
-    local items=() i
-    for (( i=0; i<${#MIRROR_NAMES[@]}; i++ )); do
-        items+=("${MIRROR_NAMES[i]}|${MIRROR_DEB[i]}")
-    done
-
     module_begin "系统镜像"
     ui_kv "系统" "$DISTRO_NAME $DISTRO_VERSION"
     ui_kv "代号" "$codename"
+    ui_kv "镜像源" "$MIRROR_NAME"
     ui_kv "目标文件" "$DEBIAN_SOURCES_FILE"
-    ui_menu "选择镜像源" items "← 放弃更换"
-    (( UI_CHOICE < 0 )) && return 0
-    local idx=$UI_CHOICE
 
     # ---- 列出待删除文件 ----
     local victims=()
@@ -1275,9 +1252,9 @@ deb_mirror_switch() {
     # ---- 预览 ----
     module_begin "确认变更"
     ui_section "镜像源"
-    ui_kv "已选" "${MIRROR_NAMES[idx]}"
-    ui_kv "主仓库" "${MIRROR_DEB[idx]}"
-    ui_kv "安全仓库" "${MIRROR_SEC[idx]}"
+    ui_kv "已选" "$MIRROR_NAME"
+    ui_kv "主仓库" "$MIRROR_DEB"
+    ui_kv "安全仓库" "$MIRROR_SEC"
 
     ui_section "将要删除"
     if (( ${#victims[@]} == 0 )); then
@@ -1290,7 +1267,7 @@ deb_mirror_switch() {
     printf '  %s未列出的文件（docker / gh / pgdg 等第三方源）一律保留%s\n' "$C_DIM" "$C_RESET"
 
     ui_section "将要写入 $DEBIAN_SOURCES_FILE"
-    _render_debian_sources "$idx" "$codename" | sed 's/^/  /'
+    _render_debian_sources "$codename" | sed 's/^/  /'
 
     printf '\n'
     log_warn "此操作不可撤销，且不会备份原文件。"
@@ -1302,11 +1279,11 @@ deb_mirror_switch() {
 
     # ---- 先验证，通过了才动真格 ----
     module_begin "验证新镜像源"
-    log_info "正在沙箱中试抓 ${MIRROR_NAMES[idx]} ..."
+    log_info "正在沙箱中试抓 $MIRROR_NAME ..."
 
     local candidate rc=0
     candidate="$(mktemp /tmp/debian.sources.XXXXXX)"
-    _render_debian_sources "$idx" "$codename" >"$candidate"
+    _render_debian_sources "$codename" >"$candidate"
 
     if _validate_sources "$candidate"; then
         log_ok "镜像源可用，验证通过。"
@@ -1352,7 +1329,7 @@ deb_mirror_switch() {
     # ---- 刷新 ----
     ui_section "刷新软件源"
     if pkg_refresh; then
-        log_ok "软件源已切换到「${MIRROR_NAMES[idx]}」。"
+        log_ok "软件源已切换到「$MIRROR_NAME」。"
     else
         log_warn "apt-get update 失败，请手动检查 $DEBIAN_SOURCES_FILE"
     fi
