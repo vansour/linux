@@ -2320,9 +2320,13 @@ register_module "network" "网络设置" "menu_network" "BBR / 内核网络参�
 #   代价是换出内容不可持久、压缩比取决于数据本身（通常 2:1 ~ 3:1）。
 #
 # 本模块做三件事：
-#   1. 写 /etc/systemd/zram-generator.conf，按内存比例配置 zram0
-#   2. 应用后验证 /dev/zram0 真的出现并挂成了 swap
-#   3. 可选：清理旧的文件形式 swap（/swapfile 与 fstab 条目）
+#   1. 删掉系统上所有 swap（文件、分区、fstab 条目），彻底切到 zram
+#   2. 写 /etc/systemd/zram-generator.conf，大小 = 内存 MB − 1
+#   3. 应用后验证 /dev/zram0 真的出现并挂成了 swap
+#
+# 「配置 zram」是一步到位的：先清空所有 swap 再建 zram，不保留
+# swapfile。清理范围是 /proc/swaps 里的全部条目加 fstab 里的 swap 行，
+# 逐个在预览里列出来 —— 仍然是明确识别的目标，不做无差别清空。
 #
 # 配置按「全新部署」语义：主配置文件与 conf.d 下的文件整份替换，
 # 写入前做快照，失败自动回滚。
@@ -2338,17 +2342,8 @@ SWAP_SWAPPINESS="${SWAP_SWAPPINESS:-100}"
 SWAP_FSTAB="${SWAP_FSTAB:-/etc/fstab}"
 SWAP_FILE="${SWAP_FILE:-/swapfile}"
 
-# zram 大小的分子/分母，默认内存的一半。
-# zram-generator 的默认值就是 min(ram/2, 4096)，这里显式写出来，
-# 便于用户看清；上限 4096 MiB 是上游给桌面机的经验值。
-ZRAM_RATIO_NUM="${ZRAM_RATIO_NUM:-1}"
-ZRAM_RATIO_DEN="${ZRAM_RATIO_DEN:-2}"
-ZRAM_MAX_MB="${ZRAM_MAX_MB:-4096}"
-
-# swappiness 在纯 zram 场景下通常调高：换出到内存盘比换出到磁盘便宜，
+# swappiness：系统上只剩 zram 时，换出到内存盘比换出到磁盘便宜，
 # 宁可多换出一些，把页缓存留给磁盘读。
-# 但如果有真实磁盘 swap 兜底，调太高会频繁换出到慢盘，所以那个值只
-# 在「系统上只剩 zram」时使用。
 
 # ============================================================
 # 取数
@@ -2360,14 +2355,14 @@ _swap_mem_mb() {
     printf '%s' "$((kb / 1024))"
 }
 
-# 按比例算出 zram 大小（MiB），上限 ZRAM_MAX_MB
+# zram 大小 = 内存 MB − 1。
+# 减 1 是为了让 zram 的设备容量略小于物理内存，避免内核在极端压力下
+# 把「可换出的空间」算成与内存等量而失去余量。
 _swap_zram_size_mb() {
-    local mem ratio
+    local mem
     mem="$(_swap_mem_mb)" || return 1
-    ratio=$((mem * ZRAM_RATIO_NUM / ZRAM_RATIO_DEN))
-    ((ratio > ZRAM_MAX_MB)) && ratio="$ZRAM_MAX_MB"
-    ((ratio >= 64)) || ratio=64
-    printf '%s' "$ratio"
+    ((mem > 64)) || mem=65
+    printf '%s' "$((mem - 1))"
 }
 
 _swap_human_mb() {
@@ -2436,43 +2431,71 @@ _swap_fstab_lines() {
     awk -v p="$path" '$1 == p && $3 == "swap" { printf "%d\t%s\n", NR, $0 }' "$SWAP_FSTAB"
 }
 
-# 删掉指向该文件的 fstab 行
-_swap_fstab_clean() {
-    local path="$1" tmp
-    [[ -n "$(_swap_fstab_lines "$path")" ]] || return 0
-    tmp="$(mktemp)" || return 1
-    if awk -v p="$path" '!($1 == p && $3 == "swap")' "$SWAP_FSTAB" >"$tmp"; then
-        if install_keep_mode "$tmp" "$SWAP_FSTAB"; then
-            rm -f "$tmp"
-            return 0
+# 清掉系统上所有 swap，一个不留。
+#   swapoff 全部条目（含分区、zram、旧 swapfile）
+#   fstab 里所有 swap 行一并移除（第三字段为 swap 的行）
+#   /proc/swaps 里指向普通文件的条目，文件本身也删掉
+#
+# 回滚所需的 fstab 原文由调用方在动手前快照，这里只管清干净。
+_swap_clear_all() {
+    local entry type fail=0
+
+    # 1) 全部 swapoff
+    while read -r entry type _; do
+        [[ -n "$entry" ]] || continue
+        [[ "$entry" == "Filename" ]] && continue
+        if swapoff "$entry" 2>/dev/null; then
+            log_ok "已关闭 $entry（$type）"
+        else
+            log_err "swapoff $entry 失败"
+            fail=1
         fi
+    done < /proc/swaps
+
+    # 2) 删掉文件形式的 swap 文件本身（分区不能删，
+    #    它的数据在块设备上，swapoff 就够了）
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if rm -f "$f" 2>/dev/null; then
+            log_ok "已删除 $f"
+        else
+            log_err "删除 $f 失败"
+            fail=1
+        fi
+    done < <(_swap_active_files)
+
+    # 3) fstab 里所有 swap 行
+    if [[ -r "$SWAP_FSTAB" ]] && grep -qE '^[^#]*[[:space:]]swap[[:space:]]' "$SWAP_FSTAB"; then
+        local tmp
+        tmp="$(mktemp)" || return 1
+        if awk '!(NF >= 3 && $3 == "swap")' "$SWAP_FSTAB" >"$tmp" \
+           && install_keep_mode "$tmp" "$SWAP_FSTAB"; then
+            log_ok "已移除 $SWAP_FSTAB 中的 swap 条目"
+        else
+            log_err "清理 $SWAP_FSTAB 失败"
+            fail=1
+        fi
+        rm -f "$tmp"
     fi
-    rm -f "$tmp"
-    return 1
+
+    ((fail)) && return 1
+    return 0
 }
 
-# 关闭并删除文件形式的 swap
-_swap_teardown_file() {
-    local path="$1"
+# 预览用：即将被清掉的 swap 条目与 fstab 行
+_swap_list_all_swaps() {
+    local entry type
+    while read -r entry type _; do
+        [[ -n "$entry" ]] || continue
+        [[ "$entry" == "Filename" ]] && continue
+        printf '%s\t%s\n' "$entry" "$type"
+    done < /proc/swaps
+}
 
-    if _swap_is_active "$path"; then
-        if swapoff "$path" 2>/dev/null; then
-            log_ok "已关闭 $path"
-        else
-            log_err "swapoff $path 失败"
-            return 1
-        fi
-    else
-        log_info "$path 当前未启用，跳过 swapoff"
-    fi
-
-    [[ -e "$path" ]] || return 0
-    if rm -f "$path"; then
-        log_ok "已删除 $path"
-        return 0
-    fi
-    log_err "删除失败: $path"
-    return 1
+_swap_list_fstab_swaps() {
+    [[ -r "$SWAP_FSTAB" ]] || return 0
+    awk 'NF >= 3 && $3 == "swap" { printf "%d\t%s\n", NR, $0 }' "$SWAP_FSTAB"
 }
 
 # ------------------------------------------------------------
@@ -2501,14 +2524,12 @@ _swap_zram_render() {
     printf '# 由 Linux 一键配置脚本生成，请勿手工编辑\n'
     printf '# 生成方式: 「Swap 管理 → 配置 zram」\n'
     printf '#\n'
-    printf '# 大小按 MemTotal 的 %s/%s 计算，上限 %s MiB。\n' \
-        "$ZRAM_RATIO_NUM" "$ZRAM_RATIO_DEN" "$ZRAM_MAX_MB"
+    printf '# 大小 = 内存 MB − 1（当前为 %s MB）。\n' "$size_mb"
     printf '# zram-size 里的 ram 是 MiB 单位的 MemTotal。\n\n'
     printf '[zram0]\n'
-    printf 'zram-size = min(ram * %s / %s, %s)\n' \
-        "$ZRAM_RATIO_NUM" "$ZRAM_RATIO_DEN" "$ZRAM_MAX_MB"
-    # 优先级高于普通 swapfile（-1 到 -2），这样有磁盘 swap 兜底时
-    # 系统优先用 zram，磁盘那份只在内存放不下时才用。
+    printf 'zram-size = ram - 1\n'
+    # 优先级高于普通 swapfile（-1 到 -2）。本模块会清掉所有磁盘
+    # swap，这个值主要是为了将来有人手工加回 swapfile 时 zram 仍然优先。
     printf 'swap-priority = 100\n'
     return 0
 }
@@ -2557,9 +2578,33 @@ _swap_snapshot() {
 
     # 正在使用的 swap 设备，回滚时据此重新启用
     _swap_active_all >"$dir/active_swaps"
-    # 旧 swapfile 的存在与 fstab 条目（回滚要恢复）
-    if [[ -e "$SWAP_FILE" ]]; then printf '1\n' >"$dir/swapfile_existed"; else printf '0\n' >"$dir/swapfile_existed"; fi
-    _swap_fstab_lines "$SWAP_FILE" >"$dir/fstab_lines"
+
+    # fstab 整份备份：_swap_clear_all 会移除其中所有 swap 行，
+    # 回滚必须原样放回（包括与本模块无关的 swap 分区条目）。
+    if [[ -e "$SWAP_FSTAB" ]]; then
+        cp -a "$SWAP_FSTAB" "$dir/fstab" 2>/dev/null || return 1
+        printf '1\n' >"$dir/fstab_existed"
+    else
+        printf '0\n' >"$dir/fstab_existed"
+    fi
+
+    # 文件形式的 swap：内容不备份（可能有几十 GB），只记清单与大小。
+    # 回滚时用 fallocate 重建再 mkswap —— 换出的页本来就无法恢复，
+    # 恢复的是「有这块 swap」这件事本身。
+    : >"$dir/swapfiles"
+    local f sz
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        sz="$(stat -c %s "$f" 2>/dev/null)"
+        [[ "$sz" =~ ^[0-9]+$ ]] || continue
+        printf '%s\t%s\n' "$f" "$sz" >>"$dir/swapfiles"
+    done < <(_swap_active_files)
+
+    # 管理路径即使当前没启用、也不在 /proc/swaps 里，只要文件在就记下
+    if [[ -e "$SWAP_FILE" ]] && ! grep -qxF "$SWAP_FILE" <(cut -f1 "$dir/swapfiles" 2>/dev/null); then
+        sz="$(stat -c %s "$SWAP_FILE" 2>/dev/null)"
+        [[ "$sz" =~ ^[0-9]+$ ]] && printf '%s\t%s\n' "$SWAP_FILE" "$sz" >>"$dir/swapfiles"
+    fi
     return 0
 }
 
@@ -2573,7 +2618,7 @@ _swap_rollback() {
 
     log_info "正在回滚到变更前的状态..."
 
-    # 1) 停掉 zram，避免与恢复后的 swapfile 抢占
+    # 1) 停掉 zram，避免与恢复后的 swap 抢占
     local dev
     while IFS= read -r dev; do
         [[ -n "$dev" ]] || continue
@@ -2583,24 +2628,44 @@ _swap_rollback() {
     # 2) 配置文件还原
     files_restore "$dir/conf"
 
-    # 3) fstab 里指向旧 swapfile 的条目还原
-    if [[ -s "$dir/fstab_lines" ]]; then
-        local n text
-        while IFS=$'\t' read -r n text; do
-            [[ -n "$text" ]] || continue
-            printf '%s\n' "$text" >>"$SWAP_FSTAB"
-        done <"$dir/fstab_lines"
+    # 3) fstab 整份放回。原本不存在就删掉，不能留个我们建的文件。
+    if [[ -f "$dir/fstab_existed" ]] && [[ "$(cat "$dir/fstab_existed")" == "1" ]]; then
+        rm -f "$SWAP_FSTAB"
+        cp -a "$dir/fstab" "$SWAP_FSTAB" 2>/dev/null || true
+    else
+        rm -f "$SWAP_FSTAB"
     fi
 
-    # 4) 旧 swapfile 若还启用着、文件也在，重新 swapon
-    if [[ -f "$dir/swapfile_existed" ]] && [[ "$(cat "$dir/swapfile_existed")" == "1" ]] \
-       && [[ -e "$SWAP_FILE" ]]; then
-        if grep -qxF "$SWAP_FILE" "$dir/active_swaps" 2>/dev/null; then
-            swapon "$SWAP_FILE" 2>/dev/null || true
-        fi
+    # 4) 重建被删掉的 swapfile，并按原清单重新 swapon
+    local path size
+    if [[ -f "$dir/swapfiles" ]]; then
+        while IFS=$'\t' read -r path size; do
+            [[ -n "$path" && -n "$size" ]] || continue
+            if [[ ! -e "$path" ]]; then
+                if have_cmd fallocate && fallocate -l "$size" "$path" 2>/dev/null; then
+                    :
+                elif have_cmd dd; then
+                    dd if=/dev/zero of="$path" bs=1M count="$((size / 1048576))" 2>/dev/null || true
+                fi
+                chmod 600 "$path" 2>/dev/null || true
+                mkswap "$path" >/dev/null 2>&1 || true
+            fi
+            if grep -qxF "$path" "$dir/active_swaps" 2>/dev/null; then
+                swapon "$path" 2>/dev/null || true
+            fi
+        done <"$dir/swapfiles"
     fi
 
-    # 5) 让 zram-generator 按恢复后的配置重建设备
+    # 5) 非文件形式的 swap（分区、zram）原本启用的，重新启用
+    local entry
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        [[ -e "$entry" ]] || continue
+        _swap_is_active "$entry" && continue
+        swapon "$entry" 2>/dev/null || true
+    done <"$dir/active_swaps" 2>/dev/null
+
+    # 6) 让 zram-generator 按恢复后的配置重建设备
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl restart systemd-zram-setup@zram0.service >/dev/null 2>&1 || true
 
@@ -2697,7 +2762,7 @@ swap_status() {
     if mem="$(_swap_mem_mb)"; then
         ui_kv "物理内存" "${mem} MB"
         size="$(_swap_zram_size_mb)"
-        ui_kv "建议 zram" "$(_swap_human_mb "$size")  (内存 $((ZRAM_RATIO_NUM * 100 / ZRAM_RATIO_DEN))%，上限 ${ZRAM_MAX_MB} MB)"
+        ui_kv "建议 zram" "$(_swap_human_mb "$size")  (内存 ${mem} MB − 1 MB)"
     else
         ui_kv "物理内存" "读不到"
     fi
@@ -2784,11 +2849,41 @@ swap_zram_enable() {
 
     ui_section "当前状态"
     ui_kv "物理内存" "${mem} MB"
-    ui_kv "将分配" "$(_swap_human_mb "$size")  (内存 $((ZRAM_RATIO_NUM * 100 / ZRAM_RATIO_DEN))%)"
+    ui_kv "将分配" "$(_swap_human_mb "$size")  (内存 ${mem} MB − 1 MB)"
     ui_kv "优先级" "100（高于磁盘 swapfile）"
     local devs
     devs="$(_swap_zram_devices | tr '\n' ' ')"
     ui_kv "当前 zram" "${devs:-无}"
+
+    # ---- 预览：将清掉的全部 swap ----
+    local swap_rows=() fstab_rows=()
+    local entry type
+    while IFS=$'\t' read -r entry type; do
+        [[ -n "$entry" ]] && swap_rows+=("$entry|$type")
+    done < <(_swap_list_all_swaps)
+    local n text
+    while IFS=$'\t' read -r n text; do
+        [[ -n "$n" ]] && fstab_rows+=("$n|$text")
+    done < <(_swap_list_fstab_swaps)
+
+    ui_section "将关闭并移除的全部 swap（彻底切到 zram）"
+    if ((${#swap_rows[@]} == 0)); then
+        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+    else
+        for entry in "${swap_rows[@]}"; do
+            printf '  %s-%s %s（%s）\n' "$C_RED" "$C_RESET" "${entry%%|*}" "${entry#*|}"
+        done
+        printf '  %s指向普通文件的条目，文件本身也会被删除。%s\n' "$C_DIM" "$C_RESET"
+    fi
+
+    ui_section "将从 $SWAP_FSTAB 移除的条目"
+    if ((${#fstab_rows[@]} == 0)); then
+        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+    else
+        for entry in "${fstab_rows[@]}"; do
+            printf '  %s-%s 第 %s 行: %s\n' "$C_RED" "$C_RESET" "${entry%%|*}" "${entry#*|}"
+        done
+    fi
 
     ui_section "将写入"
     ui_kv "文件" "$SWAP_ZRAM_CONF"
@@ -2815,7 +2910,9 @@ swap_zram_enable() {
 
     ui_section "不会改动"
     printf '  %s不卸载任何软件包，不动分区表%s\n' "$C_DIM" "$C_RESET"
-    printf '  %s不删除现有的 swapfile（要清理请用「清理旧 swapfile」）%s\n' "$C_DIM" "$C_RESET"
+    printf '  %sswap 分区只 swapoff、不删除分区本身%s\n' "$C_DIM" "$C_RESET"
+    printf '\n  %s清理期间到 zram 生效前，系统没有 swap 可用。%s\n' \
+        "$C_DIM" "$C_RESET"
 
     printf '\n'
     if ! confirm "确认配置 zram?" n; then
@@ -2857,7 +2954,20 @@ swap_zram_enable() {
         log_ok "已安装 systemd-zram-generator"
     fi
 
-    # ---- 2. 清空并写入配置 ----
+    # ---- 2. 清掉所有 swap ----
+    # 顺序上放在写 zram 配置之前：先腾空，再用新配置建 zram。
+    # 中途失败会由看门狗回滚，把 swapfile 与 fstab 条目补回去。
+    ui_section "清空所有 swap"
+    if ! _swap_clear_all; then
+        log_err "清理 swap 未能全部完成，正在回滚..."
+        _swap_watchdog_cleanup
+        _swap_rollback
+        module_end
+        return 1
+    fi
+    log_ok "已清空全部 swap。"
+
+    # ---- 3. 清空并写入配置 ----
     ui_section "写入配置"
     files_clear_dir "$SWAP_ZRAM_CONF_D" "$SWAP_ZRAM_CONF"
     if ! _swap_write_conf; then
@@ -2878,7 +2988,7 @@ swap_zram_enable() {
     fi
     log_ok "已写入 $SWAP_SYSCTL_CONF"
 
-    # ---- 3. 生成并启用设备 ----
+    # ---- 4. 生成并启用设备 ----
     ui_section "生成 zram 设备"
     # generator 在 daemon-reload 时运行，把配置变成 systemd-zram-setup@zram0.service
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -2888,7 +2998,7 @@ swap_zram_enable() {
     fi
     sysctl --system >/dev/null 2>&1 || true
 
-    # ---- 4. 验证 ----
+    # ---- 5. 验证 ----
     local why='' i
     for ((i = 0; i < 20; i++)); do
         if why="$(_swap_verify)"; then break; fi
@@ -2909,7 +3019,7 @@ swap_zram_enable() {
     ui_section "当前状态"
     _swap_show_table
 
-    # ---- 5. 确认 ----
+    # ---- 6. 确认 ----
     ui_section "确认"
     printf '\n'
     log_warn "请确认: free -h / zramctl 输出正常。"
@@ -2939,133 +3049,13 @@ swap_zram_enable() {
     module_end
 }
 
-# ============================================================
-# 3) 清理旧 swapfile
-#
-# 只处理文件形式的 swap（/proc/swaps 里以 / 开头的条目）。
-# 分区与其它 zram 设备不入选。
-# ============================================================
-swap_clean_file() {
-    require_root
-
-    local candidates=() f
-    while IFS= read -r f; do
-        [[ -n "$f" ]] && candidates+=("$f")
-    done < <(_swap_active_files)
-
-    # 管理路径即使没启用也要能删（可能只剩 fstab 条目）
-    if [[ -f "$SWAP_FILE" ]] || [[ -n "$(_swap_fstab_lines "$SWAP_FILE")" ]] || _swap_is_active "$SWAP_FILE"; then
-        local dup=0
-        for f in ${candidates[@]+"${candidates[@]}"}; do
-            [[ "$f" == "$SWAP_FILE" ]] && dup=1
-        done
-        ((dup)) || candidates+=("$SWAP_FILE")
-    fi
-
-    module_begin "清理旧 swapfile"
-    if ((${#candidates[@]} == 0)); then
-        log_info "没有文件形式的 swap，无需清理。"
-        module_end
-        return 0
-    fi
-
-    # 删完还剩什么 swap（分区与 zram 都保留）
-    local remaining=() in_list
-    while IFS= read -r f; do
-        [[ -z "$f" ]] && continue
-        in_list=0
-        for f2 in "${candidates[@]}"; do [[ "$f2" == "$f" ]] && in_list=1; done
-        ((in_list)) || remaining+=("$f")
-    done < <(_swap_active_all)
-
-    ui_section "将要删除"
-    local total_mb=0 sz
-    for f in "${candidates[@]}"; do
-        if [[ -f "$f" ]]; then
-            sz="$(stat -c %s "$f" 2>/dev/null)"
-            [[ "$sz" =~ ^[0-9]+$ ]] && total_mb=$((total_mb + sz / 1048576))
-            printf '  %s-%s %s（%s）\n' "$C_RED" "$C_RESET" "$f" \
-                "$(_swap_human_mb "$((sz / 1048576))")"
-        else
-            printf '  %s-%s %s（文件不存在，只清理配置）\n' "$C_RED" "$C_RESET" "$f"
-        fi
-    done
-
-    local lines any_fstab=0
-    for f in "${candidates[@]}"; do
-        lines="$(_swap_fstab_lines "$f")"
-        [[ -n "$lines" ]] && any_fstab=1
-    done
-    if ((any_fstab)); then
-        ui_section "$SWAP_FSTAB 中将移除的条目"
-        for f in "${candidates[@]}"; do
-            lines="$(_swap_fstab_lines "$f")"
-            [[ -n "$lines" ]] || continue
-            while IFS=$'\t' read -r n text; do
-                printf '  %s-%s 第 %s 行: %s\n' "$C_RED" "$C_RESET" "$n" "$text"
-            done <<<"$lines"
-        done
-    fi
-
-    if ((${#remaining[@]} > 0)); then
-        ui_section "不在删除范围（保留）"
-        for f in "${remaining[@]}"; do printf '  %s\n' "$f"; done
-    fi
-
-    printf '\n'
-    if ! confirm "确认删除这 ${#candidates[@]} 个 swapfile?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    module_begin "执行"
-    local ok_n=0 bad_n=0 fail=0
-    for f in "${candidates[@]}"; do
-        if _swap_teardown_file "$f"; then
-            ok_n=$((ok_n + 1))
-        else
-            bad_n=$((bad_n + 1))
-            fail=1
-        fi
-        if ! _swap_fstab_clean "$f"; then
-            log_err "清理 $SWAP_FSTAB 中指向 $f 的条目失败，请手动删除。"
-            fail=1
-        fi
-    done
-
-    ui_section "验证"
-    for f in "${candidates[@]}"; do
-        _swap_is_active "$f" && { log_err "$f 仍在 /proc/swaps 里"; fail=1; }
-        [[ -e "$f" ]] && { log_err "$f 文件仍然存在"; fail=1; }
-        [[ -n "$(_swap_fstab_lines "$f")" ]] && { log_err "$SWAP_FSTAB 里还有指向 $f 的条目"; fail=1; }
-    done
-
-    if ((fail)); then
-        log_warn "有 $bad_n 个未能完整删除，请按上面的提示处理。"
-        module_end
-        return 1
-    fi
-
-    log_ok "已删除 ${ok_n} 个 swapfile。"
-
-    ui_section "当前状态"
-    if [[ -n "$(_swap_active_all)" ]]; then
-        _swap_show_table
-    else
-        printf '  %s已无 swap%s\n' "$C_DIM" "$C_RESET"
-        log_warn "现在没有任何 swap 在用。请确认「配置 zram」已经生效。"
-    fi
-    module_end
-}
 
 menu_swap() {
     local items=(
         "状态查看|zram / swap 用量 / swappiness"
-        "配置 zram|按内存比例创建 zram0，写入 zram-generator.conf"
-        "清理旧 swapfile|删除文件形式的 swap 与 fstab 条目"
+        "配置 zram|清空所有 swap 后按「内存 MB − 1」创建 zram0"
     )
-    local fns=(swap_status swap_zram_enable swap_clean_file)
+    local fns=(swap_status swap_zram_enable)
     run_submenu "Swap 管理" items fns
 }
 
