@@ -5529,6 +5529,14 @@ _swap_fstab_lines() {
 _swap_clear_all() {
     local entry type fail=0
 
+    # 先把文件清单抓下来。swapoff 之后 /proc/swaps 就空了，
+    # 那时再去读 _swap_active_files 只会得到空列表 —— 文件永远删不掉。
+    local -a files=()
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && files+=("$f")
+    done < <(_swap_active_files)
+
     # 1) 全部 swapoff
     while read -r entry type _; do
         [[ -n "$entry" ]] || continue
@@ -5541,18 +5549,26 @@ _swap_clear_all() {
         fi
     done < /proc/swaps
 
+    # /swapfile 即使没在 /proc/swaps 里（比如只是 fstab 留着条目、
+    # 或上次 swapoff 后没删），只要文件在也该清掉 —— 预览里也是这么列的。
+    if [[ -e "$SWAP_FILE" ]]; then
+        local dup=0
+        for f in ${files[@]+"${files[@]}"}; do
+            [[ "$f" == "$SWAP_FILE" ]] && dup=1
+        done
+        ((dup)) || files+=("$SWAP_FILE")
+    fi
+
     # 2) 删掉文件形式的 swap 文件本身（分区不能删，
     #    它的数据在块设备上，swapoff 就够了）
-    local f
-    while IFS= read -r f; do
-        [[ -n "$f" ]] || continue
+    for f in ${files[@]+"${files[@]}"}; do
         if rm -f "$f" 2>/dev/null; then
             log_ok "已删除 $f"
         else
             log_err "删除 $f 失败"
             fail=1
         fi
-    done < <(_swap_active_files)
+    done
 
     # 3) fstab 里所有 swap 行
     if [[ -r "$SWAP_FSTAB" ]] && grep -qE '^[^#]*[[:space:]]swap[[:space:]]' "$SWAP_FSTAB"; then
@@ -5963,6 +5979,10 @@ swap_zram_enable() {
             printf '  %s-%s %s（%s）\n' "$C_RED" "$C_RESET" "${entry%%|*}" "${entry#*|}"
         done
         printf '  %s指向普通文件的条目，文件本身也会被删除。%s\n' "$C_DIM" "$C_RESET"
+    fi
+    # 文件在但没启用（只剩 fstab 条目或上次没删干净）也要列出
+    if [[ -e "$SWAP_FILE" ]] && ! printf '%s\n' "${swap_rows[@]+"${swap_rows[@]}"}" | grep -qxF "$SWAP_FILE"; then
+        printf '  %s-%s %s（未启用，仅文件存在）\n' "$C_RED" "$C_RESET" "$SWAP_FILE"
     fi
 
     ui_section "将从 $SWAP_FSTAB 移除的条目"
