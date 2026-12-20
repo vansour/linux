@@ -241,6 +241,8 @@ _swap_rollback() {
 
     if [[ -n "${SWAP_SNAP_FSTAB_EXISTED:-}" ]]; then
         printf '%s' "${SWAP_SNAP_FSTAB:-}" >"$SWAP_FSTAB" 2>/dev/null
+    else
+        rm -f "$SWAP_FSTAB"     # 原本没有就得删掉，不能留个我们建的文件
     fi
 
     if [[ -n "${SWAP_SNAP_SYSCTL_EXISTED:-}" ]]; then
@@ -547,6 +549,11 @@ swap_add() {
     ui_section "写入配置"
     local fstab_ok=1
     _swap_fstab_clean "$SWAP_FILE" || fstab_ok=0
+    # 原文件末尾没换行时先补一个，否则新行会粘在最后一行后面，
+    # 两行配置同时失效（可能导致开机进 emergency mode）
+    if [[ -s "$SWAP_FSTAB" && -n "$(tail -c 1 "$SWAP_FSTAB" 2>/dev/null)" ]]; then
+        printf '\n' >>"$SWAP_FSTAB" || fstab_ok=0
+    fi
     printf '%s none swap sw 0 0\n' "$SWAP_FILE" >>"$SWAP_FSTAB" || fstab_ok=0
     if (( ! fstab_ok )); then
         log_err "更新 $SWAP_FSTAB 失败，正在回滚..."

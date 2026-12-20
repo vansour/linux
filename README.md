@@ -4,7 +4,7 @@
 
 > 滚动更新，不带版本号：`install.sh` 始终由 `main` 分支的源码构建，
 > 用户每次运行拉到的就是最新版。系统信息 / 系统更新 / 常用工具 / 网络设置 /
-> Swap / 时间与时区六个模块已可用，用户管理与服务管理仍是占位。
+> Swap / 时间与时区 / systemd-networkd 七个模块。
 
 ## 特性
 
@@ -87,10 +87,9 @@ linux/
 │   ├── 02-update.sh     # 系统更新
 │   ├── 03-tools.sh      # 常用工具（Docker / gh / nginx / 测速）
 │   ├── 04-network.sh    # 网络设置（优化 / DNS / DoT）
-│   ├── 05-user.sh       # 用户管理
-│   ├── 06-service.sh    # 服务管理
-│   ├── 07-swap.sh       # Swap 管理（添加 / 删除 / swappiness）
-│   └── 08-time.sh       # 时间与时区（时区设置 / NTP 校时 / 服务器）
+│   ├── 05-swap.sh       # Swap 管理（添加 / 删除 / swappiness）
+│   ├── 06-time.sh       # 时间与时区（时区设置 / NTP 校时 / 服务器）
+│   └── 07-networkd.sh   # 启用 systemd-networkd（带自动回滚）
 └── .shellcheckrc        # shellcheck 配置（多文件 source 架构的误报屏蔽）
 ```
 

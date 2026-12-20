@@ -564,13 +564,6 @@ run_submenu() {
     done
 }
 
-# ------------------------------------------------------------
-# 占位函数：功能还没写时挂在这里，界面能跑通
-# ------------------------------------------------------------
-not_implemented() {
-    log_warn "该功能尚未实现，等需求确认后再补。"
-}
-
 
 # ════════════════════════════════════════════════════════════
 #  ↓↓↓ 内联自 lib/registry.sh
@@ -1087,11 +1080,26 @@ _debian_codename() {
     fi
 
     # 兜底：从现有源文件里推断（取第一个 Suite，去掉 -updates/-security 等后缀）
+    #
+    # deb 行的字段是 `deb [选项...] URI suite [组件...]`，选项可能含空格，
+    # 所以不能按下标取第三个字段 —— 必须先找到带 :// 的 URI，它后面那个
+    # 才是 suite。用 sed 从行尾倒着匹配会把组件名当成代号
+    # （main contrib non-free 会解析出 contrib）。
     if [[ -z "$c" ]]; then
         local f
         while IFS= read -r f; do
-            c="$(grep -hE '^(deb |Suites:)' "$f" 2>/dev/null | head -1 \
-                 | sed -E 's/^deb .* ([a-z]+)(-security|-updates|-backports)? .*/\1/; s/^Suites:[[:space:]]*//; s/[[:space:]].*//')"
+            c="$(awk '
+                /^[[:space:]]*#/ { next }
+                $1 == "deb" || $1 == "deb-src" {
+                    for (i = 2; i <= NF; i++) {
+                        if ($i ~ /:\/\//) { print $(i + 1); exit }
+                    }
+                    next
+                }
+                $1 == "Suites:" { print $2; exit }
+            ' "$f" 2>/dev/null)"
+            [[ -n "$c" ]] || continue
+            c="${c%-security}"; c="${c%-updates}"; c="${c%-backports}"
             [[ -n "$c" ]] && break
         done < <(_list_debian_source_files)
     fi
@@ -1342,36 +1350,15 @@ deb_mirror_switch() {
     module_end
 }
 
-# ------------------------------------------------------------
-# 其余功能占位
-# ------------------------------------------------------------
-upd_refresh() {
-    not_implemented          # TODO: 刷新软件源缓存
-    module_end
-}
-
-upd_upgrade() {
-    not_implemented          # TODO: 升级已安装软件包
-    module_end
-}
-
-upd_clean() {
-    not_implemented          # TODO: 清理无用依赖与缓存
-    module_end
-}
-
 menu_update() {
     local items=(
         "更换镜像源|Debian 官方 / 中科大 / 清华"
-        "刷新缓存|update"
-        "升级软件包|upgrade"
-        "清理缓存|autoremove / clean"
     )
-    local fns=(deb_mirror_switch upd_refresh upd_upgrade upd_clean)
+    local fns=(deb_mirror_switch)
     run_submenu "系统更新" items fns
 }
 
-register_module "update" "系统更新" "menu_update" "镜像源 / 升级 / 清理"
+register_module "update" "系统更新" "menu_update" "Debian 镜像源切换"
 
 
 # ════════════════════════════════════════════════════════════
@@ -1798,35 +1785,14 @@ tools_speedtest() {
     module_end
 }
 
-# ------------------------------------------------------------
-# 其余功能占位
-# ------------------------------------------------------------
-tools_basic() {
-    not_implemented          # TODO: 批量安装常用命令行工具
-    module_end
-}
-
-tools_shell() {
-    not_implemented          # TODO: zsh / oh-my-zsh / 美化
-    module_end
-}
-
-tools_bt() {
-    not_implemented          # TODO: 面板 / 运维面板安装
-    module_end
-}
-
 menu_tools() {
     local items=(
         "Docker|官方一键脚本，含 compose 插件"
         "GitHub CLI|官方源安装 gh"
         "nginx 主线版|nginx.org 官方源"
         "Speedtest|Ookla 官方源"
-        "基础工具|vim curl wget git htop 等"
-        "Shell 环境|zsh / oh-my-zsh"
-        "运维面板|常用面板一键安装"
     )
-    local fns=(tools_docker tools_gh tools_nginx tools_speedtest tools_basic tools_shell tools_bt)
+    local fns=(tools_docker tools_gh tools_nginx tools_speedtest)
     run_submenu "常用工具" items fns
 }
 
@@ -2515,17 +2481,19 @@ net_dot() {
 # 网络优化 —— 全新部署
 #
 # 按「全新部署」的语义做：把 $SYSCTL_D 下所有网络配置清空，重新生成一份
-# 完整配置（BBR + fq、按带宽延迟算的缓冲区、高并发参数、IPv6 开关）。
+# 完整配置（BBR + fq、按带宽延迟算的缓冲区、高并发参数）。
 #
-# 不做备份。配置由本脚本独占管理，改动前请自己确认清楚。
+# 配置写在 $SYSCTL_D 下的单个文件里，整份覆盖，由本脚本独占管理。
+# 不能改写成 /etc/sysctl.conf：systemd-sysctl 开机只读 sysctl.d/*.conf
+# （Debian 13 的 procps 已把 /etc/sysctl.conf 整个移除），写那里重启即失效。
+# 不做备份。改动前请自己确认清楚。
 # ============================================================
-NET_CONF="${NET_CONF:-/etc/sysctl.d/99-linux-toolkit-network.conf}"
 SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.conf}"
 SYSCTL_D="${SYSCTL_D:-/etc/sysctl.d}"
+NET_CONF="${NET_CONF:-$SYSCTL_D/99-vansour.conf}"
 
-# 本脚本管理的全部参数。用于处理 /etc/sysctl.conf ——
-# 那个文件不能整个删（可能还存着与本功能无关的设置），
-# 只能把它里面命中这些参数的行注释掉。
+# 本脚本管理的参数。/etc/sysctl.conf 不能整个删（可能还存着与本功能
+# 无关的设置），只能把它里面命中这些参数的行注释掉。
 NET_MANAGED_PARAMS=(
     net.ipv4.tcp_congestion_control net.core.default_qdisc
     net.core.rmem_max net.core.wmem_max
@@ -2537,8 +2505,6 @@ NET_MANAGED_PARAMS=(
     net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing
     net.ipv4.tcp_syncookies net.ipv4.tcp_fin_timeout
     fs.file-max
-    net.ipv6.conf.all.disable_ipv6
-    net.ipv6.conf.default.disable_ipv6
 )
 
 _bbr_in_list() {
@@ -2548,20 +2514,22 @@ _bbr_in_list() {
     return 1
 }
 
-# 待删除清单：$SYSCTL_D 下所有 .conf。
+# 待删除清单：$SYSCTL_D 下所有 .conf，除了本脚本自己的管理文件。
 # README.sysctl 之类不带 .conf 的不算配置文件，且由 procps 包提供，
 # 删掉只会让 dpkg 报文件缺失，所以不在范围内。
 _net_list_conflicts() {
     local f
     shopt -s nullglob
     for f in "$SYSCTL_D"/*.conf; do
+        [[ "$f" == "$NET_CONF" ]] && continue
         printf '%s\n' "$f"
     done
     shopt -u nullglob
 }
 
 # /etc/sysctl.conf 里命中受管参数的行号。
-# 实测这个文件的优先级高于 sysctl.d/，不处理会直接盖掉新配置。
+# 该文件在 sysctl --system 的加载顺序里排在最后，优先级高于 sysctl.d/，
+# 不处理会直接盖掉新配置。Debian 13 起这个文件通常不存在，那就无事可做。
 _net_list_sysctl_conf_lines() {
     local line key stripped n=0
     [[ -r "$SYSCTL_CONF" ]] || return 0
@@ -2644,9 +2612,8 @@ _bbr_calc() {
     BBR_BDP_RAW=$(( bw * rtt * 125 ))
 }
 
-# $3 = IPv6 取值：1 禁用 / 0 启用
 _bbr_render() {
-    local bw="$1" rtt="$2" ipv6="$3"
+    local bw="$1" rtt="$2"
 
     cat <<EOF
 # 由 Linux 一键配置脚本生成，请勿手工编辑
@@ -2677,12 +2644,6 @@ net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_max_tw_buckets = 65536
 net.ipv4.tcp_fastopen = 3
 fs.file-max = ${BBR_FILEMAX}
-
-# ---- IPv6（$([[ "$ipv6" == 1 ]] && echo 已禁用 || echo 已启用)）----
-# 只通过这两个 sysctl 设置，不写内核命令行（ipv6.disable=1 那种做法要重启）。
-# 因此只对之后新起的连接与新接口生效，已有的 IPv6 地址不会立刻消失。
-net.ipv6.conf.all.disable_ipv6 = ${ipv6}
-net.ipv6.conf.default.disable_ipv6 = ${ipv6}
 EOF
 }
 
@@ -2724,7 +2685,7 @@ _net_rollback() {
     [[ -e "$NET_SNAP_DIR/_sysctl_conf" ]] \
         && cp -a "$NET_SNAP_DIR/_sysctl_conf" "$SYSCTL_CONF" 2>/dev/null
 
-    # 还原我们自己的文件（本来没有就删掉）
+    # 还原我们自己的管理文件（本来没有就删掉）
     if [[ -e "$NET_SNAP_DIR/_ours" ]]; then
         cp -a "$NET_SNAP_DIR/_ours" "$NET_CONF" 2>/dev/null
     else
@@ -2769,20 +2730,18 @@ _net_on_interrupt() {
 }
 
 _net_verify() {
-    local expect_buf="$1" expect_ipv6="$2"
-    local cc qd rm wm v6
+    local expect_buf="$1"
+    local cc qd rm wm
 
     cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
     qd="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
     rm="$(sysctl -n net.core.rmem_max 2>/dev/null)"
     wm="$(sysctl -n net.core.wmem_max 2>/dev/null)"
-    v6="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)"
 
     [[ "$cc" == "bbr" ]] || { printf '拥塞控制算法未生效: 期望 bbr，实际 %s\n' "$cc"; return 1; }
     [[ "$qd" == "fq" ]]  || { printf '队列规则未生效: 期望 fq，实际 %s\n' "$qd"; return 1; }
     [[ "$rm" == "$expect_buf" ]] || { printf 'rmem_max 未生效: 期望 %s，实际 %s\n' "$expect_buf" "$rm"; return 1; }
     [[ "$wm" == "$expect_buf" ]] || { printf 'wmem_max 未生效: 期望 %s，实际 %s\n' "$expect_buf" "$wm"; return 1; }
-    [[ "$v6" == "$expect_ipv6" ]] || { printf 'IPv6 设置未生效: 期望 disable_ipv6=%s，实际 %s\n' "$expect_ipv6" "$v6"; return 1; }
     return 0
 }
 
@@ -2791,10 +2750,9 @@ _net_verify() {
 # ============================================================
 net_optimize() {
     local items=(
-        "全新部署|清空网络配置后重建：BBR + fq + 调优 + 并发 + IPv6"
-        "IPv6 开关|单独启用或禁用 IPv6，不动其它配置"
+        "全新部署|清空网络配置后重建：BBR + fq + 调优 + 并发"
     )
-    local fns=(net_deploy net_ipv6_toggle)
+    local fns=(net_deploy)
     run_submenu "网络优化" items fns
 }
 
@@ -2818,7 +2776,6 @@ net_deploy() {
     ui_kv "内核" "$KERNEL"
     ui_kv "当前算法" "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
     ui_kv "当前队列规则" "$(sysctl -n net.core.default_qdisc 2>/dev/null)"
-    ui_kv "当前 IPv6" "$([[ "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)" == 1 ]] && echo 已禁用 || echo 已启用)"
     printf '\n'
     pause
 
@@ -2829,23 +2786,25 @@ net_deploy() {
 
     local bw rtt
     while true; do
-        ask "服务器带宽 (Mbps)" "${NET_INPUT_BW:-}"
+        if ! ask "服务器带宽 (Mbps)" "${NET_INPUT_BW:-}"; then
+            log_info "输入中断，已取消。"
+            module_end
+            return 0
+        fi
         bw="$REPLY"
         [[ "$bw" =~ ^[0-9]+$ ]] && (( bw >= 1 && bw <= 100000 )) && break
         log_warn "请输入 1-100000 之间的整数（Mbps）"
     done
     while true; do
-        ask "网络延迟 (ms)" "${NET_INPUT_RTT:-}"
+        if ! ask "网络延迟 (ms)" "${NET_INPUT_RTT:-}"; then
+            log_info "输入中断，已取消。"
+            module_end
+            return 0
+        fi
         rtt="$REPLY"
         [[ "$rtt" =~ ^[0-9]+$ ]] && (( rtt >= 1 && rtt <= 5000 )) && break
         log_warn "请输入 1-5000 之间的整数（毫秒）"
     done
-
-    # ---- IPv6 选择 ----
-    local v6_items=("启用 IPv6|保持默认，不禁止 IPv6" "禁用 IPv6|关闭 IPv6 协议栈")
-    ui_menu "IPv6 设置" v6_items "← 放弃部署"
-    (( UI_CHOICE < 0 )) && return 0
-    local ipv6=$(( UI_CHOICE == 1 ? 1 : 0 ))
 
     _bbr_calc "$bw" "$rtt"
 
@@ -2867,7 +2826,6 @@ net_deploy() {
     ui_kv "延迟" "${rtt} ms"
     ui_kv "BDP" "${BBR_BDP_RAW} 字节"
     ui_kv "缓冲区" "${BBR_BUF} 字节 ($(awk -v b="$BBR_BUF" 'BEGIN{printf "%.1f MB", b/1048576}'))"
-    ui_kv "IPv6" "$([[ "$ipv6" == 1 ]] && echo 禁用 || echo 启用)"
 
     ui_section "将要删除（$SYSCTL_D 下全部配置）"
     if (( ${#victims[@]} == 0 )); then
@@ -2878,20 +2836,19 @@ net_deploy() {
         done
     fi
 
+    printf '  %s不带 .conf 的文件（如 README.sysctl）不属于配置文件，不在删除范围。%s\n' "$C_DIM" "$C_RESET"
+
     if (( ${#conf_lines[@]} > 0 )); then
-        printf '\n'
         ui_section "$SYSCTL_CONF 中将被注释的行"
         for n in "${conf_lines[@]}"; do
             printf '  %s#%s %s\n' "$C_YELLOW" "$n" "$(sed -n "${n}p" "$SYSCTL_CONF")"
         done
-        printf '  %s该文件优先级高于 sysctl.d/，不处理会直接盖掉新配置。%s\n' "$C_DIM" "$C_RESET"
+        printf '  %s该文件在加载顺序上排在 sysctl.d/ 之后，不处理会盖掉新配置。%s\n' "$C_DIM" "$C_RESET"
         printf '  %s不能整个删除：里面可能还有与本功能无关的设置。%s\n' "$C_DIM" "$C_RESET"
     fi
 
-    printf '  %s不带 .conf 的文件（如 README.sysctl）不属于配置文件，不在删除范围。%s\n' "$C_DIM" "$C_RESET"
-
     ui_section "将要写入 $NET_CONF"
-    _bbr_render "$bw" "$rtt" "$ipv6" | sed 's/^/  /'
+    _bbr_render "$bw" "$rtt" | sed 's/^/  /'
 
     printf '\n'
     log_warn "全新部署：上述配置将被清空重建，不做备份，不可撤销。"
@@ -2927,21 +2884,32 @@ net_deploy() {
     fi
 
     mkdir -p "$(dirname "$NET_CONF")"
-    if _bbr_render "$bw" "$rtt" "$ipv6" >"$NET_CONF"; then
-        log_ok "已写入 $NET_CONF"
-    else
-        log_err "写入失败，正在回滚..."
+    local tmp
+    tmp="$(mktemp)"
+    if ! _bbr_render "$bw" "$rtt" >"$tmp"; then
+        log_err "生成配置失败，正在回滚..."
+        rm -f "$tmp"
         _net_disarm_trap
         _net_rollback
         module_end
         return 1
     fi
+    if ! install_keep_mode "$tmp" "$NET_CONF"; then
+        log_err "写入失败，正在回滚..."
+        rm -f "$tmp"
+        _net_disarm_trap
+        _net_rollback
+        module_end
+        return 1
+    fi
+    rm -f "$tmp"
+    log_ok "已写入 $NET_CONF"
 
     # ---- 生效并验证 ----
     ui_section "加载并验证"
     sysctl --system >/dev/null 2>&1 || true
 
-    if _net_verify "$BBR_BUF" "$ipv6"; then
+    if _net_verify "$BBR_BUF"; then
         log_ok "网络优化已生效。"
         _net_disarm_trap
         rm -rf "${NET_SNAP_DIR:-}"      # 已生效，现场快照不再需要
@@ -2954,7 +2922,6 @@ net_deploy() {
         ui_kv "wmem_max" "$(sysctl -n net.core.wmem_max)"
         ui_kv "somaxconn" "$(sysctl -n net.core.somaxconn)"
         ui_kv "netdev_backlog" "$(sysctl -n net.core.netdev_max_backlog)"
-        ui_kv "IPv6" "$([[ "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" == 1 ]] && echo 已禁用 || echo 已启用)"
         log_info "已建立的连接沿用旧算法，新建连接才走 BBR。"
     else
         log_err "验证未通过，正在回滚..."
@@ -2968,216 +2935,21 @@ net_deploy() {
     module_end
 }
 
-# ============================================================
-# IPv6 开关（单独使用，不动其它配置）
-# ============================================================
-net_ipv6_toggle() {
-    require_root
-
-    local cur
-    cur="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)"
-    local cur_label
-    [[ "$cur" == 1 ]] && cur_label="已禁用" || cur_label="已启用"
-
-    local items=(
-        "启用 IPv6|关闭 IPv6 协议栈限制"
-        "禁用 IPv6|开启 IPv6 协议栈限制"
-    )
-
-    module_begin "IPv6 开关"
-    ui_kv "当前状态" "$cur_label"
-    ui_kv "配置文件" "$NET_CONF"
-    ui_menu "选择操作" items "← 返回上级"
-    (( UI_CHOICE < 0 )) && return 0
-
-    local target=$(( UI_CHOICE == 1 ? 1 : 0 ))
-    local label
-    [[ "$target" == 1 ]] && label="禁用" || label="启用"
-
-    if [[ "$target" == "$cur" ]]; then
-        log_info "IPv6 当前就是「${label}」状态，无需改动。"
-        module_end
-        return 0
-    fi
-
-    module_begin "确认"
-    ui_kv "当前" "$cur_label"
-    ui_kv "将变为" "$([[ "$target" == 1 ]] && echo 已禁用 || echo 已启用)"
-    ui_kv "写入" "$NET_CONF"
-    printf '\n'
-    if ! confirm "确认${label} IPv6?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    # 改这一个文件里的 IPv6 两行。文件不存在就新建一份只含 IPv6 的。
-    local base="$NET_CONF"
-    if [[ -e "$base" ]]; then
-        local tmp
-        tmp="$(mktemp)"
-        # 去掉旧的 IPv6 两行，其余原样保留
-        grep -vE '^[[:space:]]*net\.ipv6\.conf\.(all|default)\.disable_ipv6' "$base" >"$tmp" || true
-        {
-            printf '\n# ---- IPv6（由脚本更新）----\n'
-            printf 'net.ipv6.conf.all.disable_ipv6 = %s\n' "$target"
-            printf 'net.ipv6.conf.default.disable_ipv6 = %s\n' "$target"
-        } >>"$tmp"
-        install -m 0644 "$tmp" "$base"
-        rm -f "$tmp"
-    else
-        mkdir -p "$(dirname "$base")"
-        {
-            printf '# 由 Linux 一键配置脚本生成\n'
-            printf '# 仅含 IPv6 设置。完整部署请用「网络优化 → 全新部署」。\n\n'
-            printf 'net.ipv6.conf.all.disable_ipv6 = %s\n' "$target"
-            printf 'net.ipv6.conf.default.disable_ipv6 = %s\n' "$target"
-        } >"$base"
-    fi
-
-    sysctl --system >/dev/null 2>&1 || true
-    local now
-    now="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)"
-
-    if [[ "$now" == "$target" ]]; then
-        log_ok "IPv6 已${label}。"
-        log_info "仅对新连接与新接口生效；已有 IPv6 地址不会立刻消失。"
-    elif [[ -z "$now" ]]; then
-        # 内核未编译 IPv6 时 /proc/sys/net/ipv6 整个不存在，sysctl 读出来是空的、
-        # 写进去静默无效。这不是「配置被覆盖」，报成未生效只会误导排查方向。
-        log_warn "读不到 net.ipv6.conf.all.disable_ipv6。"
-        log_info "当前内核可能未编译 IPv6 支持（无 /proc/sys/net/ipv6），此项无从设置。"
-        module_end
-        return 1
-    else
-        log_err "设置未生效（当前值 $now），可能有更高优先级的配置覆盖了它。"
-        log_info "检查: sysctl -n net.ipv6.conf.all.disable_ipv6"
-        module_end
-        return 1
-    fi
-
-    module_end
-}
-# ------------------------------------------------------------
-# 其余功能占位
-# ------------------------------------------------------------
-net_ip_config() {
-    not_implemented          # TODO: 静态 IP / DHCP 配置
-    module_end
-}
-
-net_proxy() {
-    not_implemented          # TODO: 系统代理 / 环境变量代理
-    module_end
-}
-
-net_connectivity() {
-    not_implemented          # TODO: 连通性测试 / 测速
-    module_end
-}
-
 menu_network() {
     local items=(
-        "网络优化|BBR + fq / 调优 / 并发 / IPv6 全新部署"
+        "网络优化|BBR + fq / 调优 / 并发 全新部署"
         "DNS 设置|Cloudflare / Google / 腾讯 / 阿里"
         "DoT 加密 DNS|DNS over TLS，检查 853 端口"
-        "IP 配置|静态 IP / DHCP"
-        "代理设置|系统级 / 终端代理"
-        "连通测试|延迟 / 测速"
     )
-    local fns=(net_optimize net_dns net_dot net_ip_config net_proxy net_connectivity)
+    local fns=(net_optimize net_dns net_dot)
     run_submenu "网络设置" items fns
 }
 
-register_module "network" "网络设置" "menu_network" "优化 / DNS / DoT / 代理"
+register_module "network" "网络设置" "menu_network" "优化 / DNS / DoT"
 
 
 # ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/05-user.sh
-# ════════════════════════════════════════════════════════════
-# ============================================================
-# 模块: 用户管理
-# id: user
-# ============================================================
-
-usr_create() {
-    not_implemented          # TODO: 新建用户 / 设置密码 / sudo 权限
-    module_end
-}
-
-usr_sshkey() {
-    not_implemented          # TODO: 导入公钥 / 生成密钥对
-    module_end
-}
-
-usr_ssh_harden() {
-    not_implemented          # TODO: 改端口 / 禁 root 登录 / 禁密码登录
-    module_end
-}
-
-usr_passwd_policy() {
-    not_implemented          # TODO: 密码策略 / 登录失败锁定
-    module_end
-}
-
-menu_user() {
-    local items=(
-        "创建用户|新建 / 授权 sudo"
-        "SSH 密钥|导入公钥 / 生成密钥"
-        "SSH 加固|端口 / 禁止 root 登录"
-        "密码策略|复杂度 / 失败锁定"
-    )
-    local fns=(usr_create usr_sshkey usr_ssh_harden usr_passwd_policy)
-    run_submenu "用户管理" items fns
-}
-
-register_module "user" "用户管理" "menu_user" "用户 / SSH / 权限"
-
-
-# ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/06-service.sh
-# ════════════════════════════════════════════════════════════
-# ============================================================
-# 模块: 服务管理
-# id: service
-# ============================================================
-
-svc_list() {
-    not_implemented          # TODO: 列出运行中/已启用的服务
-    module_end
-}
-
-svc_control() {
-    not_implemented          # TODO: 启动/停止/重启/开机自启
-    module_end
-}
-
-svc_logs() {
-    not_implemented          # TODO: 查看服务日志 journalctl
-    module_end
-}
-
-svc_timer() {
-    not_implemented          # TODO: 定时任务 crontab / systemd timer
-    module_end
-}
-
-menu_service() {
-    local items=(
-        "服务列表|运行中 / 已启用"
-        "服务控制|启停 / 重启 / 自启"
-        "查看日志|journalctl"
-        "定时任务|cron / systemd timer"
-    )
-    local fns=(svc_list svc_control svc_logs svc_timer)
-    run_submenu "服务管理" items fns
-}
-
-register_module "service" "服务管理" "menu_service" "systemd 服务 / 定时任务"
-
-
-# ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/07-swap.sh
+#  ↓↓↓ 内联自 modules/05-swap.sh
 # ════════════════════════════════════════════════════════════
 # ============================================================
 # 模块: Swap 管理
@@ -3421,6 +3193,8 @@ _swap_rollback() {
 
     if [[ -n "${SWAP_SNAP_FSTAB_EXISTED:-}" ]]; then
         printf '%s' "${SWAP_SNAP_FSTAB:-}" >"$SWAP_FSTAB" 2>/dev/null
+    else
+        rm -f "$SWAP_FSTAB"     # 原本没有就得删掉，不能留个我们建的文件
     fi
 
     if [[ -n "${SWAP_SNAP_SYSCTL_EXISTED:-}" ]]; then
@@ -3727,6 +3501,11 @@ swap_add() {
     ui_section "写入配置"
     local fstab_ok=1
     _swap_fstab_clean "$SWAP_FILE" || fstab_ok=0
+    # 原文件末尾没换行时先补一个，否则新行会粘在最后一行后面，
+    # 两行配置同时失效（可能导致开机进 emergency mode）
+    if [[ -s "$SWAP_FSTAB" && -n "$(tail -c 1 "$SWAP_FSTAB" 2>/dev/null)" ]]; then
+        printf '\n' >>"$SWAP_FSTAB" || fstab_ok=0
+    fi
     printf '%s none swap sw 0 0\n' "$SWAP_FILE" >>"$SWAP_FSTAB" || fstab_ok=0
     if (( ! fstab_ok )); then
         log_err "更新 $SWAP_FSTAB 失败，正在回滚..."
@@ -3989,7 +3768,7 @@ register_module "swap" "Swap 管理" "menu_swap" "添加 / 删除 / swappiness"
 
 
 # ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/08-time.sh
+#  ↓↓↓ 内联自 modules/06-time.sh
 # ════════════════════════════════════════════════════════════
 # ============================================================
 # 模块: 时间与时区
@@ -4299,7 +4078,7 @@ _time_tz_apply() {
 # 记录现场。
 #
 # /etc/localtime 是二进制 tzfile，含 NUL 字节，$(cat) 那种存内存的写法
-# （07-swap 的 fstab、04-network 的 resolv.conf 用的）会把它毁掉，还原时
+# （05-swap 的 fstab、04-network 的 resolv.conf 用的）会把它毁掉，还原时
 # 就得到一个损坏的文件。所以按字节复制到临时目录 —— 和 _net_snapshot 一样。
 # cp -a 还有个好处：符号链接按链接复制，相对目标的相对性天然保持。
 _time_tz_snapshot() {
@@ -4334,6 +4113,10 @@ _time_tz_rollback() {
     # 它同时管着 /etc/localtime 和 /etc/timezone，手工改容易留下不一致
     if [[ -n "$old" ]] && _time_have_systemd && _time_tz_valid "$old"; then
         if timedatectl set-timezone "$old" 2>/dev/null; then
+            # timedatectl 只改 /etc/localtime，不碰 /etc/timezone，
+            # 不补这一下回滚后那里会留着新时区（见 _time_tz_apply 里的说明）
+            _time_tz_write_tzfile "$old" 2>/dev/null \
+                || log_warn "还原 $TIME_TZFILE 失败，请手动检查"
             _time_tz_snapshot_cleanup
             return 0
         fi
@@ -4368,11 +4151,18 @@ _time_tz_rollback() {
 # 换路径就没法测；而且前两条已经蕴含了它（链接正好指向那个文件，两边
 # 读的就是同一个 tzfile），它只能带来夏令时临界点上跨秒的误报。
 _time_tz_verify() {
-    local tz="$1" want
+    local tz="$1" want raw
     want="$TIME_ZONEINFO/$tz"
 
     [[ -L "$TIME_LOCALTIME" ]] || { printf '不是符号链接'; return 1; }
-    [[ "$(readlink -f "$TIME_LOCALTIME" 2>/dev/null)" == "$want" ]] \
+
+    # 比较 readlink -f 的结果而不是原始链接目标：timedatectl 写的是
+    # 绝对路径，手工写法可能用 ../usr/share/zoneinfo 这类相对路径。
+    # 但 zoneinfo 里 UTC → Etc/UTC、GMT → Etc/GMT 以及大量地区别名
+    # （America/Montreal → Toronto）本身就是符号链接，readlink -f 会
+    # 一路解析到底，和 want 对不上。所以两边都按同一规则解析后再比。
+    raw="$(readlink -f "$TIME_LOCALTIME" 2>/dev/null)"
+    [[ "$raw" == "$(readlink -f "$want" 2>/dev/null)" ]] \
         || { printf '链接指向别处'; return 1; }
     _time_tz_is_tzfile "$TIME_LOCALTIME" || { printf '不是 TZif 文件'; return 1; }
     return 0
@@ -4539,8 +4329,8 @@ _time_ntp_conf() {
 # 本工具曾短暂写过主配置（未发布），那种残留会被 drop-in 盖住 ——
 # 功能上无害，但「恢复默认」之后它还会继续生效，必须能识别出来清掉。
 _time_ntp_stale_block() {
-    [[ "$1" == "systemd-timesyncd" ]] || return 0
-    [[ -r "$TIME_TIMESYNCD_CONF" ]] || return 0
+    [[ "$1" == "systemd-timesyncd" ]] || return 1
+    [[ -r "$TIME_TIMESYNCD_CONF" ]] || return 1
     grep -qF -- "$TIME_BLOCK_BEGIN" "$TIME_TIMESYNCD_CONF" 2>/dev/null
 }
 
@@ -6066,6 +5856,944 @@ menu_time() {
 }
 
 register_module "time" "时间与时区" "menu_time" "时区设置 / NTP 自动校时"
+
+
+# ════════════════════════════════════════════════════════════
+#  ↓↓↓ 内联自 modules/07-networkd.sh
+# ════════════════════════════════════════════════════════════
+# ============================================================
+# 模块: systemd-networkd
+# id: networkd
+#
+# 把系统从其它网络管理器（NetworkManager / ifupdown / dhcpcd /
+# connman / wicked / netctl）迁移到 systemd-networkd。
+#
+# 安全性分三层：
+#   1. 迁移前从「当前运行状态」生成等价配置（地址、网关、路由、DNS、
+#      MTU、DHCP 与否），已由 networkd 管理的链路原样保留，不重写。
+#   2. 先启动 networkd 并验证连通，再去动冲突服务与软件包 ——
+#      顺序颠倒的话，中间会有一个完全没有网络管理器的空窗。
+#   3. 全程挂看门狗：限时内没确认网络正常，自动回滚到原管理器。
+#      即使 SSH 直接断掉、连键盘都够不着，也能自愈。
+# ============================================================
+
+NETD_NETWORK_DIR="${NETD_NETWORK_DIR:-/etc/systemd/network}"
+NETD_STATE_DIR="${NETD_STATE_DIR:-/run/vansour-netd}"
+NETD_WATCHDOG_UNIT="${NETD_WATCHDOG_UNIT:-vansour-netd-rollback}"
+NETD_WATCHDOG_DELAY="${NETD_WATCHDOG_DELAY:-120}" # 未确认则多久后回滚（秒）
+
+# 冲突管理器：单元名 -> 软件包（Debian / RHEL 各一份）
+NETD_CONFLICT_UNITS=(NetworkManager networking dhcpcd connman wicked netctl)
+NETD_CONFLICT_PKGS_DEB=(network-manager ifupdown dhcpcd dhcpcd5 dhcpcd-base connman wicked wicked-service netctl)
+NETD_CONFLICT_PKGS_RHEL=(NetworkManager dhcp-client connman wicked netctl)
+
+# 这些包一旦被卸载会直接把机器搞坏（比如 systemd 本身提供 networkd），
+# 卸载预览里出现任何一个就整体中止。
+NETD_PURGE_FORBIDDEN=(systemd openssh-server linux-image grub initramfs-tools e2fsprogs)
+
+# ============================================================
+# 探测
+# ============================================================
+_netd_have_networkd() {
+    have_cmd networkctl && [[ -x /usr/lib/systemd/systemd-networkd ]]
+}
+
+_netd_active() {
+    have_cmd systemctl && systemctl is-active --quiet systemd-networkd 2>/dev/null
+}
+
+# 物理网卡（有 device 链接的那些）。lo、docker0、veth、br-* 都没有，
+# 天然被排除 —— 它们的地址不该由本模块固化进配置文件。
+_netd_phys_links() {
+    local d dev
+    for d in /sys/class/net/*; do
+        [[ -e "$d" ]] || continue
+        dev="$(basename "$d")"
+        [[ "$dev" == "lo" ]] && continue
+        [[ -e "$d/device" ]] || continue
+        printf '%s\n' "$dev"
+    done
+}
+
+_netd_is_wireless() {
+    local d="/sys/class/net/$1"
+    [[ -d "$d/wireless" || -d "$d/phy80211" ]]
+}
+
+_netd_mtu() {
+    local m
+    m="$(cat "/sys/class/net/$1/mtu" 2>/dev/null)"
+    [[ "$m" =~ ^[0-9]+$ ]] && printf '%s' "$m"
+}
+
+_netd_addrs4() {
+    ip -o -4 addr show dev "$1" scope global 2>/dev/null | awk '{ print $4 }'
+}
+
+_netd_addrs6() {
+    ip -o -6 addr show dev "$1" scope global 2>/dev/null | awk '{ print $4 }'
+}
+
+# 默认网关。ip -o 输出形如
+#   default via 1.2.3.4 dev eth0 proto static
+_netd_gateways() {
+    local fam="$1" dev="$2"
+    ip -o -"$fam" route show default dev "$dev" 2>/dev/null \
+        | awk '{ for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1) }' \
+        | awk '!seen[$0]++'
+}
+
+# 除默认路由和地址自动生成的 on-link 路由之外的静态路由。
+# 只收带 via 的：没有网关的那些是内核按地址生成的，写进配置反而会重复。
+_netd_extra_routes() {
+    local fam="$1" dev="$2"
+    ip -o -"$fam" route show dev "$dev" proto static 2>/dev/null \
+        | grep -v '^default ' \
+        | grep ' via ' \
+        | sed 's/[[:space:]]*$//'
+}
+
+# 当前生效的上游 DNS。
+# 有 systemd-resolved 时 resolv.conf 里只有 127.0.0.53 这个 stub，
+# 直接读它会把自己的回环地址写进配置文件 —— 必须问 resolvectl 要真实上游。
+_netd_dns() {
+    local dev="$1" out=''
+    if have_cmd resolvectl && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        out="$(resolvectl dns "$dev" 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//')"
+        [[ -n "${out// /}" ]] || out="$(resolvectl dns 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//')"
+        # Global 行没有链路前缀，形如 "Global: 1.1.1.1 8.8.8.8"
+        out="$(printf '%s\n' "$out" | tr ' ' '\n' | grep -E '^[0-9a-fA-F:.]+$')"
+    fi
+    local resolv="${RESOLV_CONF:-/etc/resolv.conf}"
+    if [[ -z "$out" && -r "$resolv" ]]; then
+        out="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ { print $2 }' "$resolv" 2>/dev/null)"
+    fi
+    printf '%s\n' "$out" | grep -vE '^127\.|^::1$' | awk '!seen[$0]++'
+}
+
+# ------------------------------------------------------------
+# 判断某条链路当前是 DHCP 还是静态
+#
+# 依次看：路由协议标记（最直接）、networkd/NM/dhclient 的租约、
+# 各管理器自己的配置。全都没有就按静态处理 —— 静态会原样复刻当前
+# 地址，即使它本来是 DHCP 租来的，迁移后也不会换 IP。
+# ------------------------------------------------------------
+_netd_dhcp_mode() {
+    local dev="$1" idx f
+
+    # 1) 路由里带 proto dhcp，说明地址是 DHCP 分配的
+    if ip -o -4 route show dev "$dev" 2>/dev/null | grep -q ' proto dhcp' \
+       || ip -o -6 route show dev "$dev" 2>/dev/null | grep -q ' proto dhcp'; then
+        printf 'dhcp'
+        return
+    fi
+
+    # 2) networkd 自己的租约
+    idx="$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)"
+    if [[ -n "$idx" ]] && grep -qs '^ADDRESS=' "/run/systemd/netif/leases/$idx"; then
+        printf 'dhcp'
+        return
+    fi
+
+    # 3) NetworkManager keyfile：看 [ipv4] 段的 method=
+    for f in /etc/NetworkManager/system-connections/*.nmconnection; do
+        [[ -f "$f" ]] || continue
+        grep -qE "^interface-name=$dev$" "$f" 2>/dev/null || continue
+        if awk '/^\[ipv4\]/ { s = 1; next } /^\[/ { s = 0 } s && /^method=auto/ { f = 1 } END { exit !f }' "$f"; then
+            printf 'dhcp'
+            return
+        fi
+    done
+
+    # 4) ifupdown：iface eth0 inet dhcp
+    if [[ -r /etc/network/interfaces ]]; then
+        if awk -v d="$dev" '$1 == "iface" && $2 == d && $4 == "dhcp" { f = 1 } END { exit !f }' \
+             /etc/network/interfaces; then
+            printf 'dhcp'
+            return
+        fi
+    fi
+
+    # 5) dhclient 租约
+    if grep -qs "interface \"$dev\"" /var/lib/dhcp/dhclient*.leases /var/lib/dhcp/dhclient.leases 2>/dev/null; then
+        printf 'dhcp'
+        return
+    fi
+
+    printf 'static'
+}
+
+# 该链路是否已由 networkd 接管（有生效的 Network File）。
+_netd_managed_file() {
+    _netd_active || return 1
+    networkctl status "$1" --no-pager 2>/dev/null \
+        | awk -F': ' '/Network File:/ { print $2; exit }'
+}
+
+# ------------------------------------------------------------
+# 渲染 .network。只写与当前状态等价的配置。
+#   $1 链路名  $2 模式(static|dhcp)  $3 v4 地址  $4 v6 地址
+#   $5 网关  $6 DNS  $7 额外路由  $8 MTU
+# ------------------------------------------------------------
+_netd_render() {
+    local dev="$1" mode="$2" v4="$3" v6="$4" gws="$5" dns="$6" routes="$7" mtu="$8"
+    local a g d r m
+
+    printf '# 由 Linux 一键配置脚本生成（启用 systemd-networkd）\n'
+    printf '# 迁移前状态：%s\n\n' "$([[ "$mode" == dhcp ]] && echo 'DHCP' || echo '静态地址')"
+    printf '[Match]\nName=%s\n\n' "$dev"
+    printf '[Network]\n'
+
+    if [[ "$mode" == "dhcp" ]]; then
+        printf 'DHCP=ipv4\n'
+        # 原本有全局 IPv6 地址就保留 RA，否则不主动引入 IPv6
+        if [[ -n "${v6// /}" ]]; then
+            printf 'IPv6AcceptRA=yes\n'
+        else
+            printf 'IPv6AcceptRA=no\n'
+        fi
+    else
+        for a in $v4 $v6; do
+            printf 'Address=%s\n' "$a"
+        done
+        for g in $gws; do
+            printf 'Gateway=%s\n' "$g"
+        done
+        for d in $dns; do
+            printf 'DNS=%s\n' "$d"
+        done
+        printf 'DHCP=no\n'
+        # 静态就是静态：关掉 RA，免得路由器再塞进来一个当前不存在的地址
+        printf 'IPv6AcceptRA=no\n'
+    fi
+
+    # systemd 257 起才有；更老的版本会忽略并在日志里告警，
+    # 但那条告警本身无害。它保证 networkd 启动时不清理现有地址，
+    # 即使生成的配置漏了什么，连接也不会当场断掉。
+    printf 'KeepConfiguration=yes\n'
+
+    if [[ -n "$mtu" && "$mtu" != "1500" ]]; then
+        printf '\n[Link]\nMTUBytes=%s\n' "$mtu"
+    fi
+
+    if [[ -n "${routes// /}" ]]; then
+        printf '\n# 原有静态路由\n'
+        local -a f
+        local i dest gw
+        while IFS= read -r r; do
+            [[ -n "$r" ]] || continue
+            # 形如：1.2.3.0/24 via 10.0.0.1 proto static
+            read -ra f <<<"$r"
+            ((${#f[@]} >= 3)) || continue
+            dest="${f[0]}"
+            gw=''
+            for (( i=1; i<${#f[@]}; i++ )); do
+                [[ "${f[i]}" == "via" ]] && { gw="${f[i + 1]:-}"; break; }
+            done
+            [[ -n "$dest" && -n "$gw" ]] || continue
+            printf '\n[Route]\nDestination=%s\nGateway=%s\n' "$dest" "$gw"
+        done <<<"$routes"
+    fi
+}
+
+# ============================================================
+# 冲突探测
+# ============================================================
+# 当前存在的、会与 networkd 抢网卡的单元。用 FragmentPath 判断「装没装」，
+# 不能用 is-enabled —— 没启用的管理器照样会在被依赖时拉起。
+_netd_conflict_units() {
+    local u p
+    for u in "${NETD_CONFLICT_UNITS[@]}"; do
+        p="$(systemctl show -p FragmentPath "$u.service" 2>/dev/null | cut -d= -f2-)"
+        [[ -n "$p" ]] && printf '%s\n' "$u"
+    done
+}
+
+# 冲突单元对应的软件包（按本机包管理器能认的名字）。
+_netd_conflict_pkgs() {
+    local list_name="NETD_CONFLICT_PKGS_DEB"
+    case "$DISTRO_FAMILY" in
+        debian) list_name="NETD_CONFLICT_PKGS_DEB" ;;
+        rhel)   list_name="NETD_CONFLICT_PKGS_RHEL" ;;
+        *)      printf ''; return 0 ;;
+    esac
+    local -n _pkgs="$list_name"
+    local p
+    for p in "${_pkgs[@]}"; do
+        _netd_pkg_installed "$p" && printf '%s\n' "$p"
+    done
+}
+
+_netd_pkg_installed() {
+    case "$DISTRO_FAMILY" in
+        debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed' ;;
+        rhel)   rpm -q "$1" >/dev/null 2>&1 ;;
+        *)      return 1 ;;
+    esac
+}
+
+# 卸载模拟：把连带会被删掉的包列出来，供预览与安全闸使用。
+_netd_remove_simulate() {
+    (($#)) || return 0
+    case "$DISTRO_FAMILY" in
+        debian)
+            # REMOVED 段的内容可能折成多行；遇到统计行或空行即结束。
+            # 每行按词拆开逐个输出，调用方不用再管换行与对齐。
+            DEBIAN_FRONTEND=noninteractive apt-get remove -s -- "$@" 2>/dev/null \
+                | awk '
+                    /^The following packages will be REMOVED:/ { s = 1; next }
+                    !s { next }
+                    /^[0-9]+ upgraded/ || /^$/ { exit }
+                    {
+                        for (i = 1; i <= NF; i++) print $i
+                    }
+                '
+            ;;
+        rhel)
+            # dnf 的模拟输出格式不稳定，交给上层只显示目标包
+            printf '%s\n' "$@"
+            ;;
+        *)  printf '%s\n' "$@" ;;
+    esac
+}
+
+# 卸载预览里出现关键包就拒绝执行。比「先卸了再说」安全得多。
+_netd_purge_guard() {
+    local removal="$1" line bad tok
+    # 按包名逐个精确比对，不做子串匹配 —— "systemd" 会误伤
+    # systemd-timesyncd / systemd-resolved 这类本该允许的包。
+    # 前缀匹配只认「包名」或「包名:架构」「包名-版本」这几种形式。
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        for tok in $line; do
+            tok="${tok%%:*}"
+            for bad in "${NETD_PURGE_FORBIDDEN[@]}"; do
+                if [[ "$tok" == "$bad" || "$tok" == "$bad"-* ]]; then
+                    printf '%s' "$tok"
+                    return 1
+                fi
+            done
+        done
+    done <<<"$removal"
+    return 0
+}
+
+# 冲突配置文件（/etc/systemd/network 下不是我们写的那些）。
+# 它们会在 networkd 启动时生效，可能与新生成的配置抢同一条链路。
+_netd_conflict_confs() {
+    local f
+    shopt -s nullglob
+    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
+        [[ "$f" == "$NETD_NETWORK_DIR"/99-vansour-* ]] && continue
+        printf '%s\n' "$f"
+    done
+    shopt -u nullglob
+}
+
+# ============================================================
+# 现场快照 / 回滚
+#
+# 快照落盘（$NETD_STATE_DIR）而不是只存内存：看门狗是独立进程，
+# 它要能自己读到现场并回滚，不能依赖本进程还活着。
+# ============================================================
+_netd_snapshot() {
+    local dir="$NETD_STATE_DIR"
+    rm -rf "$dir"
+    mkdir -p "$dir/network" "$dir/units" || return 1
+
+    # 1) networkd 配置目录整体复制（含我们稍后要生成的文件）
+    cp -a "$NETD_NETWORK_DIR/." "$dir/network/" 2>/dev/null || true
+
+    # 2) 冲突单元的启用状态：enabled / disabled / masked
+    local u state
+    : >"$dir/units/state"
+    for u in "${NETD_CONFLICT_UNITS[@]}"; do
+        state="$(systemctl is-enabled "$u.service" 2>/dev/null || true)"
+        printf '%s %s\n' "$u" "${state:-disabled}" >>"$dir/units/state"
+    done
+
+    # 3) 软件包清单（回滚时据此重装）
+    local pkg
+    : >"$dir/packages"
+    while IFS= read -r pkg; do
+        [[ -n "$pkg" ]] || continue
+        case "$DISTRO_FAMILY" in
+            debian) dpkg-query -W -f='${Package}=${Version}\n' "$pkg" 2>/dev/null ;;
+            rhel)   rpm -q --qf '%{NAME}=%{VERSION}-%{RELEASE}\n' "$pkg" 2>/dev/null ;;
+        esac
+    done < <(_netd_snapshot_pkgs)
+
+    # 4) networkd 原本是否在跑。_netd_active 用的是 --quiet，本身无输出，
+    # 但还是显式判断一次更直白，免得哪天它开始打印别的东西把标记弄脏。
+    if _netd_active; then
+        printf '1\n' >"$dir/networkd_was_active"
+    else
+        printf '0\n' >"$dir/networkd_was_active"
+    fi
+    return 0
+}
+
+# 快照要记的包 = 冲突包 + 它们依赖的、可能被连带卸载的包。
+# 直接把模拟卸载结果一并记下来，回滚时按原版本装回去。
+_netd_snapshot_pkgs() {
+    local pkgs=() p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && pkgs+=("$p")
+    done < <(_netd_conflict_pkgs)
+    ((${#pkgs[@]})) || return 0
+
+    printf '%s\n' "${pkgs[@]}"
+    _netd_remove_simulate "${pkgs[@]}" \
+        | sed 's/[*[:space:]]//g' \
+        | grep -v '^$' \
+        | grep -vxF -f <(printf '%s\n' "${pkgs[@]}")
+}
+
+# 回滚：还原本地配置、恢复单元启用状态、重装被卸载的包、重启原管理器。
+# 每一步都尽力而为，任何一步失败都继续往下走 —— 半途放弃更糟。
+_netd_rollback() {
+    local dir="$NETD_STATE_DIR" u state
+
+    if [[ ! -d "$dir" ]]; then
+        log_warn "找不到现场快照 $dir，无法自动回滚。"
+        return 1
+    fi
+
+    log_info "正在回滚到迁移前的状态..."
+
+    # 1) 配置目录还原：只清内容，不重建目录本身 —— 目录的属主与权限
+    # 可能被管理员改过，rm -rf 再 mkdir 会把它们重置成 0755 root。
+    mkdir -p "$NETD_NETWORK_DIR"
+    find "$NETD_NETWORK_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+    cp -a "$dir/network/." "$NETD_NETWORK_DIR/" 2>/dev/null || true
+
+    # 2) 重装软件包（在恢复单元状态之前，否则 start 会找不到单元）
+    local specs=() names=() spec
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        specs+=("$spec")
+        names+=("${spec%%=*}")
+    done <"$dir/packages" 2>/dev/null
+    if ((${#specs[@]})); then
+        log_info "重新安装 ${#specs[@]} 个软件包..."
+        case "$DISTRO_FAMILY" in
+            debian)
+                # 每个 spec 必须各占一个参数（pkg=版本 形式）。拼成一个字符串
+                # 会被 apt 当成一个不存在的包名。
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
+                    -- "${specs[@]}" >/dev/null 2>&1 \
+                    || log_warn "重装软件包失败，请手动执行: apt-get install ${names[*]}"
+                ;;
+            rhel)
+                dnf install -y -- "${names[@]}" >/dev/null 2>&1 \
+                    || log_warn "重装软件包失败，请手动执行: dnf install ${names[*]}"
+                ;;
+        esac
+    fi
+
+    # 3) 恢复单元启用状态。not-found 表示原本就没装这个单元，
+    # 既不能 enable 也不必 disable —— 在还没有该单元时操作会污染
+    # /etc/systemd/system 下的软链，直接跳过。
+    while read -r u state; do
+        [[ -n "$u" ]] || continue
+        [[ "$state" == "not-found" ]] && continue
+        systemctl unmask "$u.service" >/dev/null 2>&1 || true
+        case "$state" in
+            enabled)  systemctl enable "$u.service" >/dev/null 2>&1 || true ;;
+            masked)   systemctl mask "$u.service" >/dev/null 2>&1 || true ;;
+            *)        systemctl disable "$u.service" >/dev/null 2>&1 || true ;;
+        esac
+    done <"$dir/units/state" 2>/dev/null
+
+    # 4) 该起来的管理器重新起来
+    if [[ -f "$dir/networkd_was_active" ]] && [[ "$(cat "$dir/networkd_was_active")" == "0" ]]; then
+        systemctl disable --now systemd-networkd >/dev/null 2>&1 || true
+        systemctl disable --now systemd-networkd.socket >/dev/null 2>&1 || true
+    fi
+    # 每个单元的状态要逐行重新读，不能复用上一轮循环留下的 $state
+    local us rest
+    while IFS=' ' read -r us rest; do
+        [[ -n "$us" ]] || continue
+        [[ "$rest" == "enabled" ]] || continue
+        systemctl start "$us.service" >/dev/null 2>&1 || true
+    done <"$dir/units/state" 2>/dev/null
+
+    _netd_apply_resolv_hint
+    rm -rf "$dir"
+    log_ok "回滚完成。"
+    return 0
+}
+
+# 回滚后如果原管理器是 NetworkManager，resolv.conf 可能还指向 resolved stub。
+# 这里只提示，不擅自改 —— 空手改 DNS 链路本身就是断网风险。
+_netd_apply_resolv_hint() {
+    local resolv="${RESOLV_CONF:-/etc/resolv.conf}"
+    if _netd_active && [[ -L "$resolv" ]] \
+       && [[ "$(readlink -f "$resolv" 2>/dev/null)" == */systemd/resolve/* ]]; then
+        log_info "resolv.conf 当前指向 systemd-resolved 的 stub（未改动）。"
+    fi
+    return 0
+}
+
+# ============================================================
+# 看门狗
+#
+# 独立 systemd 单元，$NETD_WATCHDOG_DELAY 秒后检查确认标记；
+# 标记不存在就调回滚脚本。这样即使 SSH 断了、用户没法确认，
+# 也会自动恢复网络。
+# ============================================================
+_netd_watchdog_arm() {
+    local script="$NETD_STATE_DIR/rollback.sh"
+    mkdir -p "$NETD_STATE_DIR" || return 1
+
+    # 回滚脚本自带现场，不依赖当前进程的变量
+    cat >"$script" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
+LOG_FILE=/var/log/linux-toolkit.log
+EOF
+    # 把回滚所需函数与快照路径带进去。
+    # have_cmd 在 core.sh 里，必须一起带上 —— 少它的结果是
+    # 回滚脚本跑到 _netd_active 就报 command not found。
+    {
+        declare -f have_cmd log_info log_warn log_ok log_err log_debug \
+                    _netd_active _netd_rollback _netd_apply_resolv_hint \
+                    _ts _log_write _log_rotate
+        # 脚本带 set -u，任何被引用但没定义的变量都会让它当场退出 ——
+        # 回滚脚本崩掉等于保护彻底失效，所以这里逐个给出确定的值。
+        printf 'NETD_STATE_DIR=%q\n' "$NETD_STATE_DIR"
+        printf 'NETD_NETWORK_DIR=%q\n' "$NETD_NETWORK_DIR"
+        printf 'RESOLV_CONF=%q\n' "${RESOLV_CONF:-/etc/resolv.conf}"
+        printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
+        printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
+            "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
+        printf 'LOG_LEVEL=%q LOG_MAX_BYTES=%q LOG_FILE=%q\n' \
+            "${LOG_LEVEL:-info}" "${LOG_MAX_BYTES:-1048576}" "${LOG_FILE:-/var/log/linux-toolkit.log}"
+        printf '\n'
+        printf 'if [[ -e %q ]]; then\n' "$NETD_STATE_DIR/confirmed"
+        printf '  echo "已确认网络正常，跳过回滚"\n'
+        printf 'else\n'
+        printf '  echo "未在时限内确认，开始自动回滚"\n'
+        printf '  _netd_rollback\n'
+        printf 'fi\n'
+        printf 'rm -rf %q\n' "$NETD_STATE_DIR"
+    } >>"$script"
+    chmod +x "$script" || return 1
+
+    have_cmd systemctl || return 1
+    # --on-active 会建一个 .timer + 到点才启动的 .service；
+    # 两者都可能残留，先清一遍再建，避免 "unit already exists"。
+    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    # --on-active 用的是 monotonic 计时器，不受系统时间调整影响
+    systemd-run --unit="$NETD_WATCHDOG_UNIT" --on-active="$NETD_WATCHDOG_DELAY" \
+        --description="networkd 迁移看门狗（超时自动回滚）" \
+        /bin/bash "$script" >/dev/null 2>&1 || {
+        log_warn "无法启动看门狗（systemd-run 失败）。"
+        log_warn "请注意：接下来若断线，将无法自动恢复。"
+        return 1
+    }
+    log_ok "看门狗已启动：${NETD_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
+    return 0
+}
+
+_netd_watchdog_confirm() {
+    mkdir -p "$NETD_STATE_DIR" && : >"$NETD_STATE_DIR/confirmed" || return 1
+    # 先写标记再停 timer：万一这两步之间到点了，脚本读到标记也会跳过回滚
+    systemctl stop "$NETD_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$NETD_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    return 0
+}
+
+_netd_watchdog_cleanup() {
+    systemctl stop "$NETD_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$NETD_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$NETD_WATCHDOG_UNIT.timer" "$NETD_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    rm -rf "$NETD_STATE_DIR"
+    return 0
+}
+
+# ============================================================
+# 验证：地址、网关、连通性
+# ============================================================
+# 导出「迁移前应该有的样子」，供切换后逐项比对。
+_netd_expect_export() {
+    local dir="$NETD_STATE_DIR"
+    : >"$dir/expect"
+    local dev v4 v6 gw4 gw6 dns
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        v4="$(_netd_addrs4 "$dev" | tr '\n' ' ')"
+        v6="$(_netd_addrs6 "$dev" | tr '\n' ' ')"
+        gw4="$(_netd_gateways 4 "$dev" | tr '\n' ' ')"
+        gw6="$(_netd_gateways 6 "$dev" | tr '\n' ' ')"
+        dns="$(_netd_dns "$dev" | tr '\n' ' ')"
+        printf '%s|%s|%s|%s|%s|%s\n' "$dev" "${v4% }" "${v6% }" "${gw4% }" "${gw6% }" "${dns% }" >>"$dir/expect"
+    done < <(_netd_phys_links)
+    return 0
+}
+
+# 比对当前状态与期望值。输出第一处不一致；全部一致返回 0。
+_netd_verify() {
+    local dir="$NETD_STATE_DIR" dev e4 e6 eg4 eg6 ed
+    local a
+
+    _netd_active || { printf 'systemd-networkd 没有在运行'; return 1; }
+
+    while IFS='|' read -r dev e4 e6 eg4 eg6 ed; do
+        [[ -n "$dev" ]] || continue
+        # 地址必须一个不少
+        for a in $e4 $e6; do
+            ip -o addr show dev "$dev" 2>/dev/null | grep -qF " $a " \
+                || { printf '%s 上缺少地址 %s' "$dev" "$a"; return 1; }
+        done
+        # 网关必须还在（v4 与 v6 分别查，混查会把 v6 网关漏掉）
+        for a in $eg4; do
+            _netd_gateways 4 "$dev" | grep -qxF -- "$a" \
+                || { printf '%s 上缺少 IPv4 默认网关 %s' "$dev" "$a"; return 1; }
+        done
+        for a in $eg6; do
+            _netd_gateways 6 "$dev" | grep -qxF -- "$a" \
+                || { printf '%s 上缺少 IPv6 默认网关 %s' "$dev" "$a"; return 1; }
+        done
+    done <"$dir/expect" 2>/dev/null
+
+    # 连通性：有默认路由就说明至少能发包，再确认能解析域名
+    if ip route show default 2>/dev/null | grep -q .; then
+        getent hosts "${NETD_PROBE_NAME:-example.com}" >/dev/null 2>&1 \
+            || { printf '默认路由在，但域名解析失败'; return 1; }
+    fi
+    return 0
+}
+
+# ============================================================
+# 主流程
+# ============================================================
+
+# 扫描现场，结果放进 NETD_PLAN_* 这几个数组（供预览与执行共用）
+_netd_plan() {
+    NETD_PLAN_DEVS=()
+    NETD_PLAN_MODES=()
+    NETD_PLAN_FILES=()
+    NETD_PLAN_MANAGED=()     # 已由 networkd 管理、无需重写的链路
+
+    local dev
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        NETD_PLAN_DEVS+=("$dev")
+        if [[ -n "$(_netd_managed_file "$dev")" ]]; then
+            NETD_PLAN_MANAGED+=("$dev")
+        fi
+        NETD_PLAN_MODES+=("$(_netd_dhcp_mode "$dev")")
+        NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/50-vansour-$dev.network")
+    done < <(_netd_phys_links)
+    return 0
+}
+
+# 已由 networkd 管理的链路，其地址配置本来就在生效，重写风险大于收益。
+_netd_needs_file() {
+    local dev="$1" i
+    for i in "${!NETD_PLAN_MANAGED[@]}"; do
+        [[ "${NETD_PLAN_MANAGED[i]}" == "$dev" ]] && return 1
+    done
+    return 0
+}
+
+netd_status() {
+    local dev
+
+    ui_section "服务"
+    if _netd_have_networkd; then
+        if _netd_active; then
+            ui_kv "systemd-networkd" "运行中"
+        else
+            ui_kv "systemd-networkd" "已安装，未运行"
+        fi
+    else
+        ui_kv "systemd-networkd" "不可用（systemd 未提供 networkctl）"
+    fi
+
+    ui_section "链路"
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        local mode file
+        mode="$(_netd_dhcp_mode "$dev")"
+        file="$(_netd_managed_file "$dev")"
+        printf '  %s%s%s  %s  %s\n' "$C_BCYAN" "$(_pad_right "$dev" 14)" "$C_RESET" \
+            "$([[ "$mode" == dhcp ]] && echo 'DHCP  ' || echo '静态  ')" \
+            "${file:-（无 .network，未被 networkd 接管）}"
+    done < <(_netd_phys_links)
+
+    ui_section "冲突"
+    local found=0 u
+    while IFS= read -r u; do
+        [[ -n "$u" ]] || continue
+        found=1
+        printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$u"
+    done < <(_netd_conflict_units)
+    (( found )) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+
+    local pkg=()
+    while IFS= read -r u; do
+        [[ -n "$u" ]] && pkg+=("$u")
+    done < <(_netd_conflict_pkgs)
+    if ((${#pkg[@]})); then
+        printf '  %s可卸载的包: %s%s\n' "$C_DIM" "${pkg[*]}" "$C_RESET"
+    fi
+
+    module_end
+}
+
+netd_enable() {
+    require_root
+
+    if ! _netd_have_networkd; then
+        module_begin "启用 systemd-networkd"
+        log_err "本机没有 systemd-networkd（networkctl 不存在）。"
+        log_info "Debian 上它在 systemd 包里，可用 systemctl status systemd-networkd 确认。"
+        module_end
+        return 1
+    fi
+
+    module_begin "启用 systemd-networkd"
+    _netd_plan
+
+    if ((${#NETD_PLAN_DEVS[@]} == 0)); then
+        log_err "没有检测到物理网卡，已中止。"
+        module_end
+        return 1
+    fi
+
+    # ---- 冲突服务与软件包 ----
+    local units=() pkgs=() u
+    while IFS= read -r u; do [[ -n "$u" ]] && units+=("$u"); done < <(_netd_conflict_units)
+    while IFS= read -r u; do [[ -n "$u" ]] && pkgs+=("$u"); done < <(_netd_conflict_pkgs)
+
+    local removal=''
+    if ((${#pkgs[@]})); then
+        removal="$(_netd_remove_simulate "${pkgs[@]}")"
+        local bad
+        if ! bad="$(_netd_purge_guard "$removal")"; then
+            module_begin "启用 systemd-networkd"
+            log_err "卸载预览里包含关键包「$bad」，已中止，未做任何修改。"
+            log_info "这会连带破坏系统。请手动处理冲突服务后再试。"
+            printf '%s\n' "$removal" | sed 's/^/    /'
+            module_end
+            return 1
+        fi
+    fi
+
+    # ---- 预览 ----
+    module_begin "启用 systemd-networkd · 确认"
+    ui_section "将生成的配置"
+    local i dev mode
+    for i in "${!NETD_PLAN_DEVS[@]}"; do
+        dev="${NETD_PLAN_DEVS[i]}"
+        mode="${NETD_PLAN_MODES[i]}"
+        if _netd_needs_file "$dev"; then
+            printf '  %s+%s %s（%s）\n' "$C_GREEN" "$C_RESET" "${NETD_PLAN_FILES[i]}" \
+                "$([[ "$mode" == dhcp ]] && echo DHCP || echo 静态，复刻当前地址)"
+        else
+            printf '  %s=%s %s 已由 networkd 管理，保持原文件不动\n' \
+                "$C_DIM" "$C_RESET" "$dev"
+        fi
+    done
+
+    ui_section "将停止并卸载的冲突服务"
+    if ((${#units[@]} == 0)) && ((${#pkgs[@]} == 0)); then
+        printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+    else
+        for u in "${units[@]}"; do
+            printf '  %s-%s %s.service\n' "$C_RED" "$C_RESET" "$u"
+        done
+        if ((${#pkgs[@]})); then
+            printf '\n'
+            ui_section "将卸载的软件包（含连带依赖）"
+            printf '%s\n' "$removal" | sed 's/^/  /'
+        fi
+    fi
+
+    ui_section "执行顺序"
+    printf '  1. 生成 .network 配置并验证语法\n'
+    printf '  2. 启动 systemd-networkd，确认地址 / 网关 / 解析都还在\n'
+    printf '  3. 验证通过后才停止并卸载冲突服务\n'
+    printf '  4. 挂 %s 秒看门狗，等你确认\n' "$NETD_WATCHDOG_DELAY"
+
+    printf '\n'
+    log_warn "本操作会卸载上列软件包，卸载后无法用 apt 一条命令还原（看门狗会自动重装）。"
+    if ! confirm "确认启用 systemd-networkd?" n; then
+        log_info "已取消，未做任何修改。"
+        module_end
+        return 0
+    fi
+
+    # ---- 快照 ----
+    module_begin "启用 systemd-networkd · 执行"
+    if ! _netd_snapshot; then
+        log_err "无法保存现场快照，为安全起见不做任何修改。"
+        module_end
+        return 1
+    fi
+    _netd_expect_export
+    log_ok "现场已保存到 $NETD_STATE_DIR"
+
+    # 看门狗必须在这里挂：从写第一个配置文件开始就有断网风险，
+    # 如果等到卸载完再挂，卸载那一步断线就再也没人救场了。
+    _netd_watchdog_arm || {
+        log_err "无法启动自动回滚看门狗，为避免失联不做任何修改。"
+        _netd_watchdog_cleanup
+        module_end
+        return 1
+    }
+
+    # ---- 1. 生成配置 ----
+    ui_section "生成配置"
+    local file
+    for i in "${!NETD_PLAN_DEVS[@]}"; do
+        dev="${NETD_PLAN_DEVS[i]}"
+        _netd_needs_file "$dev" || continue
+        file="${NETD_PLAN_FILES[i]}"
+        mkdir -p "$NETD_NETWORK_DIR"
+        if ! _netd_write_file "$dev" "${NETD_PLAN_MODES[i]}" "$file"; then
+            log_err "写入 $file 失败，正在回滚..."
+            _netd_rollback
+            module_end
+            return 1
+        fi
+        log_ok "已生成 $file"
+    done
+
+    # ---- 2. 启动 networkd 并验证 ----
+    ui_section "启动并验证"
+    systemctl enable systemd-networkd.socket >/dev/null 2>&1 || true
+    if ! systemctl enable --now systemd-networkd >/dev/null 2>&1; then
+        log_err "启动 systemd-networkd 失败，正在回滚..."
+        _netd_rollback
+        module_end
+        return 1
+    fi
+
+    # 给它时间接管链路
+    local why='' ok=0 n
+    for ((n = 0; n < 30; n++)); do
+        if why="$(_netd_verify)"; then ok=1; break; fi
+        sleep 1
+    done
+
+    if ((!ok)); then
+        log_err "验证未通过（$why），正在回滚..."
+        _netd_rollback
+        module_end
+        return 1
+    fi
+    log_ok "networkd 已接管，地址与网关均与迁移前一致。"
+
+    # ---- 3. 停止并卸载冲突服务 ----
+    ui_section "移除冲突服务"
+    local failed=0
+    for u in "${units[@]}"; do
+        if systemctl stop "$u.service" >/dev/null 2>&1; then
+            log_ok "已停止 $u"
+        else
+            log_warn "停止 $u 失败（可能本来就没在跑）"
+        fi
+        systemctl disable "$u.service" >/dev/null 2>&1 || true
+    done
+
+    if ((${#pkgs[@]})); then
+        case "$DISTRO_FAMILY" in
+            debian)
+                DEBIAN_FRONTEND=noninteractive apt-get remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
+                    || { log_err "卸载失败，正在回滚..."; _netd_rollback; module_end; return 1; }
+                ;;
+            rhel)
+                dnf remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
+                    || { log_err "卸载失败，正在回滚..."; _netd_rollback; module_end; return 1; }
+                ;;
+            *)
+                log_warn "当前发行版不支持自动卸载，请手动移除: ${pkgs[*]}"
+                failed=1
+                ;;
+        esac
+        ((failed == 0)) && log_ok "已卸载: ${pkgs[*]}"
+    fi
+
+    # 卸载动作本身也可能把刚验证过的链路弄坏（连带删依赖、触发 reload），
+    # 所以这里必须再验一次，而不是假定上一步的结果还成立。
+    local post=''
+    if ! post="$(_netd_verify)"; then
+        log_err "卸载冲突服务后验证失败（$post），正在回滚..."
+        _netd_rollback
+        module_end
+        return 1
+    fi
+    log_ok "卸载后复验通过，网络仍然正常。"
+
+    # ---- 4. 确认 ----
+    #
+    # 两种结果都要处理干净：
+    #   确认正常 → 撤看门狗，保留新配置
+    #   确认异常 → 立刻回滚，不等看门狗
+    # 两种都不做的话（用户直接 Ctrl-C 或 SSH 断掉），看门狗到点自会回滚。
+    ui_section "确认网络"
+    printf '\n'
+    log_warn "请立刻用另一个窗口测试 SSH 能否重连、能否上网。"
+    log_warn "若 ${NETD_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚到迁移前。"
+    printf '\n'
+    if confirm "网络是否正常？" y; then
+        _netd_watchdog_confirm
+        _netd_watchdog_cleanup
+        log_ok "已确认，看门狗已撤销。"
+    else
+        log_info "正在立即回滚（不等看门狗）..."
+        _netd_watchdog_cleanup
+        _netd_rollback
+        module_end
+        return 1
+    fi
+
+    ui_section "完成"
+    _netd_short_status
+    module_end
+}
+
+# 按当前状态写单个配置文件（先写到临时文件再 install，避免半截文件）
+_netd_write_file() {
+    local dev="$1" mode="$2" file="$3" tmp
+    tmp="$(mktemp)" || return 1
+    _netd_render "$dev" "$mode" \
+        "$(_netd_addrs4 "$dev" | tr '\n' ' ')" \
+        "$(_netd_addrs6 "$dev" | tr '\n' ' ')" \
+        "$(_netd_gateways 4 "$dev" | tr '\n' ' ')$(_netd_gateways 6 "$dev" | tr '\n' ' ')" \
+        "$(_netd_dns "$dev" | tr '\n' ' ')" \
+        "$(_netd_extra_routes 4 "$dev" | tr '\n' ' ')" \
+        "$(_netd_mtu "$dev")" >"$tmp" || { rm -f "$tmp"; return 1; }
+    install -m 0644 "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    return 0
+}
+
+_netd_short_status() {
+    local dev
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        ui_kv "$dev" "$(_netd_addrs4 "$dev" | head -1)  ${C_DIM}网关 $(_netd_gateways 4 "$dev" | head -1)${C_RESET}"
+    done < <(_netd_phys_links)
+}
+
+menu_networkd() {
+    local items=(
+        "状态查看|networkd 是否在跑 / 链路归属 / 冲突服务"
+        "启用 systemd-networkd|生成等价配置并迁移，带自动回滚"
+    )
+    local fns=(netd_status netd_enable)
+    run_submenu "systemd-networkd" items fns
+}
+
+register_module "networkd" "networkd" "menu_networkd" "启用 systemd-networkd"
 
 
 # ════════════════════════════════════════════════════════════

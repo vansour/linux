@@ -420,35 +420,14 @@ tools_speedtest() {
     module_end
 }
 
-# ------------------------------------------------------------
-# 其余功能占位
-# ------------------------------------------------------------
-tools_basic() {
-    not_implemented          # TODO: 批量安装常用命令行工具
-    module_end
-}
-
-tools_shell() {
-    not_implemented          # TODO: zsh / oh-my-zsh / 美化
-    module_end
-}
-
-tools_bt() {
-    not_implemented          # TODO: 面板 / 运维面板安装
-    module_end
-}
-
 menu_tools() {
     local items=(
         "Docker|官方一键脚本，含 compose 插件"
         "GitHub CLI|官方源安装 gh"
         "nginx 主线版|nginx.org 官方源"
         "Speedtest|Ookla 官方源"
-        "基础工具|vim curl wget git htop 等"
-        "Shell 环境|zsh / oh-my-zsh"
-        "运维面板|常用面板一键安装"
     )
-    local fns=(tools_docker tools_gh tools_nginx tools_speedtest tools_basic tools_shell tools_bt)
+    local fns=(tools_docker tools_gh tools_nginx tools_speedtest)
     run_submenu "常用工具" items fns
 }
 

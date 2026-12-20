@@ -44,11 +44,26 @@ _debian_codename() {
     fi
 
     # 兜底：从现有源文件里推断（取第一个 Suite，去掉 -updates/-security 等后缀）
+    #
+    # deb 行的字段是 `deb [选项...] URI suite [组件...]`，选项可能含空格，
+    # 所以不能按下标取第三个字段 —— 必须先找到带 :// 的 URI，它后面那个
+    # 才是 suite。用 sed 从行尾倒着匹配会把组件名当成代号
+    # （main contrib non-free 会解析出 contrib）。
     if [[ -z "$c" ]]; then
         local f
         while IFS= read -r f; do
-            c="$(grep -hE '^(deb |Suites:)' "$f" 2>/dev/null | head -1 \
-                 | sed -E 's/^deb .* ([a-z]+)(-security|-updates|-backports)? .*/\1/; s/^Suites:[[:space:]]*//; s/[[:space:]].*//')"
+            c="$(awk '
+                /^[[:space:]]*#/ { next }
+                $1 == "deb" || $1 == "deb-src" {
+                    for (i = 2; i <= NF; i++) {
+                        if ($i ~ /:\/\//) { print $(i + 1); exit }
+                    }
+                    next
+                }
+                $1 == "Suites:" { print $2; exit }
+            ' "$f" 2>/dev/null)"
+            [[ -n "$c" ]] || continue
+            c="${c%-security}"; c="${c%-updates}"; c="${c%-backports}"
             [[ -n "$c" ]] && break
         done < <(_list_debian_source_files)
     fi
@@ -299,33 +314,12 @@ deb_mirror_switch() {
     module_end
 }
 
-# ------------------------------------------------------------
-# 其余功能占位
-# ------------------------------------------------------------
-upd_refresh() {
-    not_implemented          # TODO: 刷新软件源缓存
-    module_end
-}
-
-upd_upgrade() {
-    not_implemented          # TODO: 升级已安装软件包
-    module_end
-}
-
-upd_clean() {
-    not_implemented          # TODO: 清理无用依赖与缓存
-    module_end
-}
-
 menu_update() {
     local items=(
         "更换镜像源|Debian 官方 / 中科大 / 清华"
-        "刷新缓存|update"
-        "升级软件包|upgrade"
-        "清理缓存|autoremove / clean"
     )
-    local fns=(deb_mirror_switch upd_refresh upd_upgrade upd_clean)
+    local fns=(deb_mirror_switch)
     run_submenu "系统更新" items fns
 }
 
-register_module "update" "系统更新" "menu_update" "镜像源 / 升级 / 清理"
+register_module "update" "系统更新" "menu_update" "Debian 镜像源切换"

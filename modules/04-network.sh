@@ -678,17 +678,19 @@ net_dot() {
 # 网络优化 —— 全新部署
 #
 # 按「全新部署」的语义做：把 $SYSCTL_D 下所有网络配置清空，重新生成一份
-# 完整配置（BBR + fq、按带宽延迟算的缓冲区、高并发参数、IPv6 开关）。
+# 完整配置（BBR + fq、按带宽延迟算的缓冲区、高并发参数）。
 #
-# 不做备份。配置由本脚本独占管理，改动前请自己确认清楚。
+# 配置写在 $SYSCTL_D 下的单个文件里，整份覆盖，由本脚本独占管理。
+# 不能改写成 /etc/sysctl.conf：systemd-sysctl 开机只读 sysctl.d/*.conf
+# （Debian 13 的 procps 已把 /etc/sysctl.conf 整个移除），写那里重启即失效。
+# 不做备份。改动前请自己确认清楚。
 # ============================================================
-NET_CONF="${NET_CONF:-/etc/sysctl.d/99-linux-toolkit-network.conf}"
 SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.conf}"
 SYSCTL_D="${SYSCTL_D:-/etc/sysctl.d}"
+NET_CONF="${NET_CONF:-$SYSCTL_D/99-vansour.conf}"
 
-# 本脚本管理的全部参数。用于处理 /etc/sysctl.conf ——
-# 那个文件不能整个删（可能还存着与本功能无关的设置），
-# 只能把它里面命中这些参数的行注释掉。
+# 本脚本管理的参数。/etc/sysctl.conf 不能整个删（可能还存着与本功能
+# 无关的设置），只能把它里面命中这些参数的行注释掉。
 NET_MANAGED_PARAMS=(
     net.ipv4.tcp_congestion_control net.core.default_qdisc
     net.core.rmem_max net.core.wmem_max
@@ -700,8 +702,6 @@ NET_MANAGED_PARAMS=(
     net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing
     net.ipv4.tcp_syncookies net.ipv4.tcp_fin_timeout
     fs.file-max
-    net.ipv6.conf.all.disable_ipv6
-    net.ipv6.conf.default.disable_ipv6
 )
 
 _bbr_in_list() {
@@ -711,20 +711,22 @@ _bbr_in_list() {
     return 1
 }
 
-# 待删除清单：$SYSCTL_D 下所有 .conf。
+# 待删除清单：$SYSCTL_D 下所有 .conf，除了本脚本自己的管理文件。
 # README.sysctl 之类不带 .conf 的不算配置文件，且由 procps 包提供，
 # 删掉只会让 dpkg 报文件缺失，所以不在范围内。
 _net_list_conflicts() {
     local f
     shopt -s nullglob
     for f in "$SYSCTL_D"/*.conf; do
+        [[ "$f" == "$NET_CONF" ]] && continue
         printf '%s\n' "$f"
     done
     shopt -u nullglob
 }
 
 # /etc/sysctl.conf 里命中受管参数的行号。
-# 实测这个文件的优先级高于 sysctl.d/，不处理会直接盖掉新配置。
+# 该文件在 sysctl --system 的加载顺序里排在最后，优先级高于 sysctl.d/，
+# 不处理会直接盖掉新配置。Debian 13 起这个文件通常不存在，那就无事可做。
 _net_list_sysctl_conf_lines() {
     local line key stripped n=0
     [[ -r "$SYSCTL_CONF" ]] || return 0
@@ -807,9 +809,8 @@ _bbr_calc() {
     BBR_BDP_RAW=$(( bw * rtt * 125 ))
 }
 
-# $3 = IPv6 取值：1 禁用 / 0 启用
 _bbr_render() {
-    local bw="$1" rtt="$2" ipv6="$3"
+    local bw="$1" rtt="$2"
 
     cat <<EOF
 # 由 Linux 一键配置脚本生成，请勿手工编辑
@@ -840,12 +841,6 @@ net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_max_tw_buckets = 65536
 net.ipv4.tcp_fastopen = 3
 fs.file-max = ${BBR_FILEMAX}
-
-# ---- IPv6（$([[ "$ipv6" == 1 ]] && echo 已禁用 || echo 已启用)）----
-# 只通过这两个 sysctl 设置，不写内核命令行（ipv6.disable=1 那种做法要重启）。
-# 因此只对之后新起的连接与新接口生效，已有的 IPv6 地址不会立刻消失。
-net.ipv6.conf.all.disable_ipv6 = ${ipv6}
-net.ipv6.conf.default.disable_ipv6 = ${ipv6}
 EOF
 }
 
@@ -887,7 +882,7 @@ _net_rollback() {
     [[ -e "$NET_SNAP_DIR/_sysctl_conf" ]] \
         && cp -a "$NET_SNAP_DIR/_sysctl_conf" "$SYSCTL_CONF" 2>/dev/null
 
-    # 还原我们自己的文件（本来没有就删掉）
+    # 还原我们自己的管理文件（本来没有就删掉）
     if [[ -e "$NET_SNAP_DIR/_ours" ]]; then
         cp -a "$NET_SNAP_DIR/_ours" "$NET_CONF" 2>/dev/null
     else
@@ -932,20 +927,18 @@ _net_on_interrupt() {
 }
 
 _net_verify() {
-    local expect_buf="$1" expect_ipv6="$2"
-    local cc qd rm wm v6
+    local expect_buf="$1"
+    local cc qd rm wm
 
     cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
     qd="$(sysctl -n net.core.default_qdisc 2>/dev/null)"
     rm="$(sysctl -n net.core.rmem_max 2>/dev/null)"
     wm="$(sysctl -n net.core.wmem_max 2>/dev/null)"
-    v6="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)"
 
     [[ "$cc" == "bbr" ]] || { printf '拥塞控制算法未生效: 期望 bbr，实际 %s\n' "$cc"; return 1; }
     [[ "$qd" == "fq" ]]  || { printf '队列规则未生效: 期望 fq，实际 %s\n' "$qd"; return 1; }
     [[ "$rm" == "$expect_buf" ]] || { printf 'rmem_max 未生效: 期望 %s，实际 %s\n' "$expect_buf" "$rm"; return 1; }
     [[ "$wm" == "$expect_buf" ]] || { printf 'wmem_max 未生效: 期望 %s，实际 %s\n' "$expect_buf" "$wm"; return 1; }
-    [[ "$v6" == "$expect_ipv6" ]] || { printf 'IPv6 设置未生效: 期望 disable_ipv6=%s，实际 %s\n' "$expect_ipv6" "$v6"; return 1; }
     return 0
 }
 
@@ -954,10 +947,9 @@ _net_verify() {
 # ============================================================
 net_optimize() {
     local items=(
-        "全新部署|清空网络配置后重建：BBR + fq + 调优 + 并发 + IPv6"
-        "IPv6 开关|单独启用或禁用 IPv6，不动其它配置"
+        "全新部署|清空网络配置后重建：BBR + fq + 调优 + 并发"
     )
-    local fns=(net_deploy net_ipv6_toggle)
+    local fns=(net_deploy)
     run_submenu "网络优化" items fns
 }
 
@@ -981,7 +973,6 @@ net_deploy() {
     ui_kv "内核" "$KERNEL"
     ui_kv "当前算法" "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
     ui_kv "当前队列规则" "$(sysctl -n net.core.default_qdisc 2>/dev/null)"
-    ui_kv "当前 IPv6" "$([[ "$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)" == 1 ]] && echo 已禁用 || echo 已启用)"
     printf '\n'
     pause
 
@@ -992,23 +983,25 @@ net_deploy() {
 
     local bw rtt
     while true; do
-        ask "服务器带宽 (Mbps)" "${NET_INPUT_BW:-}"
+        if ! ask "服务器带宽 (Mbps)" "${NET_INPUT_BW:-}"; then
+            log_info "输入中断，已取消。"
+            module_end
+            return 0
+        fi
         bw="$REPLY"
         [[ "$bw" =~ ^[0-9]+$ ]] && (( bw >= 1 && bw <= 100000 )) && break
         log_warn "请输入 1-100000 之间的整数（Mbps）"
     done
     while true; do
-        ask "网络延迟 (ms)" "${NET_INPUT_RTT:-}"
+        if ! ask "网络延迟 (ms)" "${NET_INPUT_RTT:-}"; then
+            log_info "输入中断，已取消。"
+            module_end
+            return 0
+        fi
         rtt="$REPLY"
         [[ "$rtt" =~ ^[0-9]+$ ]] && (( rtt >= 1 && rtt <= 5000 )) && break
         log_warn "请输入 1-5000 之间的整数（毫秒）"
     done
-
-    # ---- IPv6 选择 ----
-    local v6_items=("启用 IPv6|保持默认，不禁止 IPv6" "禁用 IPv6|关闭 IPv6 协议栈")
-    ui_menu "IPv6 设置" v6_items "← 放弃部署"
-    (( UI_CHOICE < 0 )) && return 0
-    local ipv6=$(( UI_CHOICE == 1 ? 1 : 0 ))
 
     _bbr_calc "$bw" "$rtt"
 
@@ -1030,7 +1023,6 @@ net_deploy() {
     ui_kv "延迟" "${rtt} ms"
     ui_kv "BDP" "${BBR_BDP_RAW} 字节"
     ui_kv "缓冲区" "${BBR_BUF} 字节 ($(awk -v b="$BBR_BUF" 'BEGIN{printf "%.1f MB", b/1048576}'))"
-    ui_kv "IPv6" "$([[ "$ipv6" == 1 ]] && echo 禁用 || echo 启用)"
 
     ui_section "将要删除（$SYSCTL_D 下全部配置）"
     if (( ${#victims[@]} == 0 )); then
@@ -1041,20 +1033,19 @@ net_deploy() {
         done
     fi
 
+    printf '  %s不带 .conf 的文件（如 README.sysctl）不属于配置文件，不在删除范围。%s\n' "$C_DIM" "$C_RESET"
+
     if (( ${#conf_lines[@]} > 0 )); then
-        printf '\n'
         ui_section "$SYSCTL_CONF 中将被注释的行"
         for n in "${conf_lines[@]}"; do
             printf '  %s#%s %s\n' "$C_YELLOW" "$n" "$(sed -n "${n}p" "$SYSCTL_CONF")"
         done
-        printf '  %s该文件优先级高于 sysctl.d/，不处理会直接盖掉新配置。%s\n' "$C_DIM" "$C_RESET"
+        printf '  %s该文件在加载顺序上排在 sysctl.d/ 之后，不处理会盖掉新配置。%s\n' "$C_DIM" "$C_RESET"
         printf '  %s不能整个删除：里面可能还有与本功能无关的设置。%s\n' "$C_DIM" "$C_RESET"
     fi
 
-    printf '  %s不带 .conf 的文件（如 README.sysctl）不属于配置文件，不在删除范围。%s\n' "$C_DIM" "$C_RESET"
-
     ui_section "将要写入 $NET_CONF"
-    _bbr_render "$bw" "$rtt" "$ipv6" | sed 's/^/  /'
+    _bbr_render "$bw" "$rtt" | sed 's/^/  /'
 
     printf '\n'
     log_warn "全新部署：上述配置将被清空重建，不做备份，不可撤销。"
@@ -1090,21 +1081,32 @@ net_deploy() {
     fi
 
     mkdir -p "$(dirname "$NET_CONF")"
-    if _bbr_render "$bw" "$rtt" "$ipv6" >"$NET_CONF"; then
-        log_ok "已写入 $NET_CONF"
-    else
-        log_err "写入失败，正在回滚..."
+    local tmp
+    tmp="$(mktemp)"
+    if ! _bbr_render "$bw" "$rtt" >"$tmp"; then
+        log_err "生成配置失败，正在回滚..."
+        rm -f "$tmp"
         _net_disarm_trap
         _net_rollback
         module_end
         return 1
     fi
+    if ! install_keep_mode "$tmp" "$NET_CONF"; then
+        log_err "写入失败，正在回滚..."
+        rm -f "$tmp"
+        _net_disarm_trap
+        _net_rollback
+        module_end
+        return 1
+    fi
+    rm -f "$tmp"
+    log_ok "已写入 $NET_CONF"
 
     # ---- 生效并验证 ----
     ui_section "加载并验证"
     sysctl --system >/dev/null 2>&1 || true
 
-    if _net_verify "$BBR_BUF" "$ipv6"; then
+    if _net_verify "$BBR_BUF"; then
         log_ok "网络优化已生效。"
         _net_disarm_trap
         rm -rf "${NET_SNAP_DIR:-}"      # 已生效，现场快照不再需要
@@ -1117,7 +1119,6 @@ net_deploy() {
         ui_kv "wmem_max" "$(sysctl -n net.core.wmem_max)"
         ui_kv "somaxconn" "$(sysctl -n net.core.somaxconn)"
         ui_kv "netdev_backlog" "$(sysctl -n net.core.netdev_max_backlog)"
-        ui_kv "IPv6" "$([[ "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" == 1 ]] && echo 已禁用 || echo 已启用)"
         log_info "已建立的连接沿用旧算法，新建连接才走 BBR。"
     else
         log_err "验证未通过，正在回滚..."
@@ -1131,125 +1132,14 @@ net_deploy() {
     module_end
 }
 
-# ============================================================
-# IPv6 开关（单独使用，不动其它配置）
-# ============================================================
-net_ipv6_toggle() {
-    require_root
-
-    local cur
-    cur="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)"
-    local cur_label
-    [[ "$cur" == 1 ]] && cur_label="已禁用" || cur_label="已启用"
-
-    local items=(
-        "启用 IPv6|关闭 IPv6 协议栈限制"
-        "禁用 IPv6|开启 IPv6 协议栈限制"
-    )
-
-    module_begin "IPv6 开关"
-    ui_kv "当前状态" "$cur_label"
-    ui_kv "配置文件" "$NET_CONF"
-    ui_menu "选择操作" items "← 返回上级"
-    (( UI_CHOICE < 0 )) && return 0
-
-    local target=$(( UI_CHOICE == 1 ? 1 : 0 ))
-    local label
-    [[ "$target" == 1 ]] && label="禁用" || label="启用"
-
-    if [[ "$target" == "$cur" ]]; then
-        log_info "IPv6 当前就是「${label}」状态，无需改动。"
-        module_end
-        return 0
-    fi
-
-    module_begin "确认"
-    ui_kv "当前" "$cur_label"
-    ui_kv "将变为" "$([[ "$target" == 1 ]] && echo 已禁用 || echo 已启用)"
-    ui_kv "写入" "$NET_CONF"
-    printf '\n'
-    if ! confirm "确认${label} IPv6?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    # 改这一个文件里的 IPv6 两行。文件不存在就新建一份只含 IPv6 的。
-    local base="$NET_CONF"
-    if [[ -e "$base" ]]; then
-        local tmp
-        tmp="$(mktemp)"
-        # 去掉旧的 IPv6 两行，其余原样保留
-        grep -vE '^[[:space:]]*net\.ipv6\.conf\.(all|default)\.disable_ipv6' "$base" >"$tmp" || true
-        {
-            printf '\n# ---- IPv6（由脚本更新）----\n'
-            printf 'net.ipv6.conf.all.disable_ipv6 = %s\n' "$target"
-            printf 'net.ipv6.conf.default.disable_ipv6 = %s\n' "$target"
-        } >>"$tmp"
-        install -m 0644 "$tmp" "$base"
-        rm -f "$tmp"
-    else
-        mkdir -p "$(dirname "$base")"
-        {
-            printf '# 由 Linux 一键配置脚本生成\n'
-            printf '# 仅含 IPv6 设置。完整部署请用「网络优化 → 全新部署」。\n\n'
-            printf 'net.ipv6.conf.all.disable_ipv6 = %s\n' "$target"
-            printf 'net.ipv6.conf.default.disable_ipv6 = %s\n' "$target"
-        } >"$base"
-    fi
-
-    sysctl --system >/dev/null 2>&1 || true
-    local now
-    now="$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)"
-
-    if [[ "$now" == "$target" ]]; then
-        log_ok "IPv6 已${label}。"
-        log_info "仅对新连接与新接口生效；已有 IPv6 地址不会立刻消失。"
-    elif [[ -z "$now" ]]; then
-        # 内核未编译 IPv6 时 /proc/sys/net/ipv6 整个不存在，sysctl 读出来是空的、
-        # 写进去静默无效。这不是「配置被覆盖」，报成未生效只会误导排查方向。
-        log_warn "读不到 net.ipv6.conf.all.disable_ipv6。"
-        log_info "当前内核可能未编译 IPv6 支持（无 /proc/sys/net/ipv6），此项无从设置。"
-        module_end
-        return 1
-    else
-        log_err "设置未生效（当前值 $now），可能有更高优先级的配置覆盖了它。"
-        log_info "检查: sysctl -n net.ipv6.conf.all.disable_ipv6"
-        module_end
-        return 1
-    fi
-
-    module_end
-}
-# ------------------------------------------------------------
-# 其余功能占位
-# ------------------------------------------------------------
-net_ip_config() {
-    not_implemented          # TODO: 静态 IP / DHCP 配置
-    module_end
-}
-
-net_proxy() {
-    not_implemented          # TODO: 系统代理 / 环境变量代理
-    module_end
-}
-
-net_connectivity() {
-    not_implemented          # TODO: 连通性测试 / 测速
-    module_end
-}
-
 menu_network() {
     local items=(
-        "网络优化|BBR + fq / 调优 / 并发 / IPv6 全新部署"
+        "网络优化|BBR + fq / 调优 / 并发 全新部署"
         "DNS 设置|Cloudflare / Google / 腾讯 / 阿里"
         "DoT 加密 DNS|DNS over TLS，检查 853 端口"
-        "IP 配置|静态 IP / DHCP"
-        "代理设置|系统级 / 终端代理"
-        "连通测试|延迟 / 测速"
     )
-    local fns=(net_optimize net_dns net_dot net_ip_config net_proxy net_connectivity)
+    local fns=(net_optimize net_dns net_dot)
     run_submenu "网络设置" items fns
 }
 
-register_module "network" "网络设置" "menu_network" "优化 / DNS / DoT / 代理"
+register_module "network" "网络设置" "menu_network" "优化 / DNS / DoT"

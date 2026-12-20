@@ -307,7 +307,7 @@ _time_tz_apply() {
 # 记录现场。
 #
 # /etc/localtime 是二进制 tzfile，含 NUL 字节，$(cat) 那种存内存的写法
-# （07-swap 的 fstab、04-network 的 resolv.conf 用的）会把它毁掉，还原时
+# （05-swap 的 fstab、04-network 的 resolv.conf 用的）会把它毁掉，还原时
 # 就得到一个损坏的文件。所以按字节复制到临时目录 —— 和 _net_snapshot 一样。
 # cp -a 还有个好处：符号链接按链接复制，相对目标的相对性天然保持。
 _time_tz_snapshot() {
@@ -342,6 +342,10 @@ _time_tz_rollback() {
     # 它同时管着 /etc/localtime 和 /etc/timezone，手工改容易留下不一致
     if [[ -n "$old" ]] && _time_have_systemd && _time_tz_valid "$old"; then
         if timedatectl set-timezone "$old" 2>/dev/null; then
+            # timedatectl 只改 /etc/localtime，不碰 /etc/timezone，
+            # 不补这一下回滚后那里会留着新时区（见 _time_tz_apply 里的说明）
+            _time_tz_write_tzfile "$old" 2>/dev/null \
+                || log_warn "还原 $TIME_TZFILE 失败，请手动检查"
             _time_tz_snapshot_cleanup
             return 0
         fi
@@ -376,11 +380,18 @@ _time_tz_rollback() {
 # 换路径就没法测；而且前两条已经蕴含了它（链接正好指向那个文件，两边
 # 读的就是同一个 tzfile），它只能带来夏令时临界点上跨秒的误报。
 _time_tz_verify() {
-    local tz="$1" want
+    local tz="$1" want raw
     want="$TIME_ZONEINFO/$tz"
 
     [[ -L "$TIME_LOCALTIME" ]] || { printf '不是符号链接'; return 1; }
-    [[ "$(readlink -f "$TIME_LOCALTIME" 2>/dev/null)" == "$want" ]] \
+
+    # 比较 readlink -f 的结果而不是原始链接目标：timedatectl 写的是
+    # 绝对路径，手工写法可能用 ../usr/share/zoneinfo 这类相对路径。
+    # 但 zoneinfo 里 UTC → Etc/UTC、GMT → Etc/GMT 以及大量地区别名
+    # （America/Montreal → Toronto）本身就是符号链接，readlink -f 会
+    # 一路解析到底，和 want 对不上。所以两边都按同一规则解析后再比。
+    raw="$(readlink -f "$TIME_LOCALTIME" 2>/dev/null)"
+    [[ "$raw" == "$(readlink -f "$want" 2>/dev/null)" ]] \
         || { printf '链接指向别处'; return 1; }
     _time_tz_is_tzfile "$TIME_LOCALTIME" || { printf '不是 TZif 文件'; return 1; }
     return 0
@@ -547,8 +558,8 @@ _time_ntp_conf() {
 # 本工具曾短暂写过主配置（未发布），那种残留会被 drop-in 盖住 ——
 # 功能上无害，但「恢复默认」之后它还会继续生效，必须能识别出来清掉。
 _time_ntp_stale_block() {
-    [[ "$1" == "systemd-timesyncd" ]] || return 0
-    [[ -r "$TIME_TIMESYNCD_CONF" ]] || return 0
+    [[ "$1" == "systemd-timesyncd" ]] || return 1
+    [[ -r "$TIME_TIMESYNCD_CONF" ]] || return 1
     grep -qF -- "$TIME_BLOCK_BEGIN" "$TIME_TIMESYNCD_CONF" 2>/dev/null
 }
 
