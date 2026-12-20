@@ -2772,6 +2772,86 @@ RESOLVED_DNS_V6=(
     2001:4860:4860::8888 2001:4860:4860::8844
 )
 
+# ============================================================
+# 探测
+# ============================================================
+_resolved_installed() {
+    _resolved_unit_installed systemd-resolved && have_cmd resolvectl
+}
+
+_resolved_unit_installed() {
+    local u="$1" d
+    for d in /etc/systemd/system /run/systemd/system \
+             /usr/lib/systemd/system /lib/systemd/system; do
+        [[ -f "$d/$u.service" ]] && return 0
+    done
+    return 1
+}
+
+# 只查服务状态，绝不调用 resolvectl / systemctl show-timesync 这类
+# 会经 D-Bus 激活服务的命令 —— 一个只读的状态行把用户手动停掉的服务
+# 拉起来，是最容易让人摸不着头脑的行为（实测 resolvectl status 必拉起）。
+_resolved_active() {
+    have_cmd systemctl || return 1
+    systemctl is-active --quiet systemd-resolved 2>/dev/null
+}
+
+_resolved_have_systemd() {
+    [[ -d /run/systemd/system ]] && have_cmd systemctl
+}
+
+# /etc/resolv.conf 现在是什么形态
+#   stub    → 指向 stub-resolv.conf（resolved 最推荐的模式）
+#   uplink  → 指向 resolv.conf（直连上游，不经过 53 桩）
+#   static  → 指向 /usr/lib/systemd/resolv.conf（只有桩地址，没有 search）
+#   other   → 普通的静态文件，或指向别处（被别的包管理）
+_resolved_resolv_mode() {
+    local r="${RESOLV_CONF:-/etc/resolv.conf}"
+    if [[ -L "$r" ]]; then
+        case "$(readlink -f "$r" 2>/dev/null)" in
+            */systemd/resolve/stub-resolv.conf) printf 'stub'; return ;;
+            */systemd/resolve/resolv.conf)      printf 'uplink'; return ;;
+            */systemd/resolv.conf)              printf 'static'; return ;;
+        esac
+        printf 'other'
+        return
+    fi
+    if [[ -f "$r" ]]; then
+        # 普通文件里如果只有 127.0.0.53，其实也是在走 stub，只是写法老
+        local ns
+        ns="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ { print $2 }' "$r" 2>/dev/null)"
+        if [[ "$ns" == "127.0.0.53" ]]; then
+            printf 'stub'
+        else
+            printf 'other'
+        fi
+        return
+    fi
+    printf 'missing'
+}
+
+_resolved_mode_label() {
+    case "$1" in
+        stub)    printf 'stub-resolv.conf（推荐，含 search 域）' ;;
+        uplink)  printf 'resolv.conf（直连上游，绕过本地桩）' ;;
+        static)  printf '/usr/lib/systemd/resolv.conf（仅桩地址）' ;;
+        other)   printf '普通文件（由其它程序管理）' ;;
+        missing) printf '不存在' ;;
+        *)       printf '%s' "$1" ;;
+    esac
+}
+
+# 53 端口上不是 resolved 自己的监听者。
+# 用 ss 而不是 netstat：前者是 iproute2 的一部分，几乎必然存在。
+_resolved_port53_holders() {
+    have_cmd ss || return 0
+    ss -Hlntup 'sport = :53' 2>/dev/null \
+        | grep -v 'systemd-resolve' \
+        | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^users:/) { print $i; break } }' \
+        | sed 's/users:(("//; s/".*//' \
+        | sort -u
+}
+
 # 本机是否真的有可用的 IPv4 / IPv6。
 # 判据是默认路由而不是「有没有地址」：只有 link-local 的 IPv6 地址
 # 写进去也无法解析。
