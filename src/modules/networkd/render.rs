@@ -169,9 +169,6 @@ mod tests {
         p.v6 = vec!["2001:db8::1/64".into()];
         p.routes = vec!["10.0.0.0/8 via 192.0.2.1".into()];
         let s = render_link(&p);
-        assert_eq!(
-            s.rfind("[IPv6AcceptRA]").unwrap() > s.rfind("[Route]").unwrap(),
-            true
-        );
+        assert!(s.rfind("[IPv6AcceptRA]").unwrap() > s.rfind("[Route]").unwrap());
     }
 }

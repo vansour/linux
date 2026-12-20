@@ -340,15 +340,16 @@ impl TzSnapshot {
 
     pub fn rollback(&mut self, d: &Distro) {
         if let Some(old) = &self.old_tz {
-            if have_systemd() && tz_valid(old)
+            if have_systemd()
+                && tz_valid(old)
                 && RealExec
                     .run(&cmd(["timedatectl", "set-timezone", old]))
                     .success()
-                {
-                    let _ = write_timezone_file(old, d);
-                    self.cleanup();
-                    return;
-                }
+            {
+                let _ = write_timezone_file(old, d);
+                self.cleanup();
+                return;
+            }
         }
         let Some(dir) = self.dir.clone() else {
             return;
