@@ -420,14 +420,89 @@ tools_speedtest() {
     module_end
 }
 
+# ============================================================
+# Caddy —— Cloudsmith 官方源
+#
+# 密钥是 ASCII 装甲，必须 gpg --dearmor 转成二进制 keyring，
+# 否则 apt 会报 "does not contain a valid OpenPGP public key"。
+# 源文件官方给的是 deb822 之外的普通一行式，套件名固定 any-version，
+# 不随发行版代号变化 —— 这一点与 nginx 源不同，不需要 codename。
+# ============================================================
+tools_caddy() {
+    require_root
+
+    local keyring="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+    local list="$APT_SOURCES_DIR/caddy-stable.list"
+
+    module_begin "安装 Caddy"
+    ui_kv "安装方式" "Cloudsmith 官方源"
+    ui_kv "仓库" "https://dl.cloudsmith.io/public/caddy/stable"
+    ui_kv "密钥" "$keyring"
+    if _tool_installed caddy; then
+        ui_kv "当前版本" "$(_tool_version caddy)"
+    else
+        ui_kv "当前版本" "未安装"
+    fi
+
+    # 官方包会自动启动并启用 caddy.service；已装 nginx 的机器上
+    # 两者会抢 80/443，这里提前提醒而不是替用户停掉 nginx。
+    if _tool_installed nginx && ! _tool_installed caddy; then
+        printf '\n'
+        log_warn "检测到已安装 nginx，它与 Caddy 会争用 80/443 端口。"
+        log_info "如需保留 nginx，请先调整监听端口或停用它。"
+    fi
+
+    printf '\n'
+    if _tool_installed caddy && ! confirm "caddy 已安装，继续会升级。继续?" n; then
+        log_info "已取消。"
+        module_end
+        return 0
+    fi
+    if ! _tool_installed caddy && ! confirm "确认安装?" n; then
+        log_info "已取消。"
+        module_end
+        return 0
+    fi
+
+    _apt_key_install "https://dl.cloudsmith.io/public/caddy/stable/gpg.key" "$keyring" armor \
+        || { module_end; return 1; }
+    _apt_repo_install "$list" \
+        "deb [signed-by=$keyring] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" \
+        || { module_end; return 1; }
+
+    pkg_refresh || true
+    if ! pkg_install caddy; then
+        log_err "caddy 安装失败。"
+        module_end
+        return 1
+    fi
+
+    ui_section "验证"
+    if have_cmd caddy; then
+        log_ok "已安装: $(caddy version 2>/dev/null | head -1)"
+        if have_cmd systemctl && systemctl is-active --quiet caddy 2>/dev/null; then
+            log_ok "caddy 服务运行中"
+        else
+            log_warn "caddy 服务未运行，可执行: systemctl enable --now caddy"
+        fi
+    else
+        log_err "安装后未找到 caddy 命令。"
+        module_end
+        return 1
+    fi
+
+    module_end
+}
+
 menu_tools() {
     local items=(
+        "Caddy"
         "Docker"
         "GitHub CLI"
         "nginx 主线版"
         "Speedtest"
     )
-    local fns=(tools_docker tools_gh tools_nginx tools_speedtest)
+    local fns=(tools_caddy tools_docker tools_gh tools_nginx tools_speedtest)
     run_submenu "常用工具" items fns
 }
 
