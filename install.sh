@@ -6809,7 +6809,8 @@ register_module "networkd" "networkd" "menu_networkd" "启用 systemd-networkd"
 #   1. 让 resolved 接管 /etc/resolv.conf（改成指向它维护的 stub 的符号链接）
 #   2. 识别并卸载会抢 53 端口的本地解析器（dnsmasq / unbound / named /
 #      pdns-recursor / coredns / stubby / dnscrypt-proxy）
-#   3. 把当前上游 DNS 原样带过去，迁移后解析行为不变
+#   3. 上游 DNS 固定为 Cloudflare + Google，只按本机有没有 IPv4 / IPv6
+#      默认路由来取舍；只写明文，不启用 DoT
 #
 # 安全模型与 07-networkd 一致：快照 → 看门狗 → 验证 → 卸载 → 复验 → 确认。
 # 但 DNS 的失败模式不同：网络还在、解析没了，症状是「能 ping IP 不能开网页」，
@@ -6918,26 +6919,35 @@ _resolved_port53_holders() {
         | sort -u
 }
 
-# 当前上游 DNS（不含 127.x 与 ::1）。
-# resolved 正在跑就问 resolvectl —— 此时它已经起来，调用不会再改变状态。
-# 没在跑就读 /etc/resolv.conf 与 resolved.conf，一样能拿到要找的地址。
+# 固定上游：Cloudflare 与 Google，各配一个备用地址。
+# 不读现状 DNS —— 换掉现有解析器的目的就是统一到这两家，
+# 沿用旧配置等于把别人写死的东西继续带着走。
+RESOLVED_DNS_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4)
+RESOLVED_DNS_V6=(
+    2606:4700:4700::1111 2606:4700:4700::1001
+    2001:4860:4860::8888 2001:4860:4860::8844
+)
+
+# 本机是否真的有可用的 IPv4 / IPv6。
+# 判据是默认路由而不是「有没有地址」：只有 link-local 的 IPv6 地址
+# 写进去也无法解析。
+_resolved_has_ipv4() {
+    ip -4 route show default 2>/dev/null | grep -q .
+}
+
+_resolved_has_ipv6() {
+    ip -6 route show default 2>/dev/null | grep -q .
+}
+
+# 要写入的 DNS 列表（空格分隔）。只含明文地址，不含 DoT 的 #主机名。
 _resolved_upstream_dns() {
-    local out=''
-    if _resolved_active && have_cmd resolvectl; then
-        out="$(timeout 5 resolvectl dns 2>/dev/null \
-               | sed 's/^[^:]*:[[:space:]]*//' \
-               | tr ' ' '\n' \
-               | grep -E '^[0-9a-fA-F:.]+$')"
-    fi
-    if [[ -z "${out//$'\n'/}" ]]; then
-        out="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ { print $2 }' \
-               "${RESOLV_CONF:-/etc/resolv.conf}" 2>/dev/null)"
-    fi
-    if [[ -z "${out//$'\n'/}" && -r "$RESOLVED_CONF_FILE" ]]; then
-        out="$(awk -F= '/^[[:space:]]*DNS=/ { sub(/^[^=]*=/, ""); print }' \
-               "$RESOLVED_CONF_FILE" 2>/dev/null | tr ' ' '\n')"
-    fi
-    printf '%s\n' "$out" | grep -vE '^$|^127\.|^::1$' | awk '!seen[$0]++'
+    local out=()
+    _resolved_has_ipv4 && out+=("${RESOLVED_DNS_V4[@]}")
+    _resolved_has_ipv6 && out+=("${RESOLVED_DNS_V6[@]}")
+    # 两个协议栈都没有默认路由时退回 IPv4 那组：配置总得写点东西，
+    # 而且这种机器本来就上不了网，写什么都不会更糟。
+    ((${#out[@]})) || out=("${RESOLVED_DNS_V4[@]}")
+    printf '%s\n' "${out[@]}"
 }
 
 # 解析是否真的能用。用 getent 走系统 NSS 链路，等价于普通程序的行为。
@@ -7352,14 +7362,11 @@ resolved_status() {
         ui_kv "指向" "$(readlink "${RESOLV_CONF:-/etc/resolv.conf}" 2>/dev/null)"
     fi
 
-    ui_section "上游 DNS"
+    ui_section "上游 DNS（启用时将写入的固定值）"
     local dns
     dns="$(_resolved_upstream_dns | tr '\n' ' ')"
-    if [[ -n "${dns// /}" ]]; then
-        ui_kv "当前" "${dns% }"
-    else
-        ui_kv "当前" "读不到"
-    fi
+    ui_kv "Cloudflare / Google" "${dns% }"
+    ui_kv "地址族" "IPv4 $(_resolved_has_ipv4 && echo 有 || echo 无) / IPv6 $(_resolved_has_ipv6 && echo 有 || echo 无)"
     if _resolved_nss_ok; then
         ui_kv "NSS" "nsswitch.conf 已启用 resolve"
     else
@@ -7410,7 +7417,8 @@ resolved_enable() {
     # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启解析服务
     if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] && _resolved_probe_system; then
         log_info "systemd-resolved 已经在运行，resolv.conf 已指向 stub，解析正常。"
-        log_info "无需重复启用；要改上游 DNS 请用「网络设置 → DNS 设置」。"
+        log_info "无需重复启用；上游 DNS 固定为 Cloudflare + Google，由本模块写入的"
+        log_info "$RESOLVED_OUR_DROPIN 决定。"
         module_end
         return 0
     fi
@@ -7448,10 +7456,16 @@ resolved_enable() {
     ui_section "当前状态"
     ui_kv "服务" "$(_resolved_active && echo 运行中 || echo 未运行)"
     ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
-    ui_kv "上游 DNS" "$(_resolved_upstream_dns | tr '\n' ' ' | sed 's/ *$//')"
+    ui_kv "IPv4 / IPv6" "$(_resolved_has_ipv4 && echo 有 || echo 无) / $(_resolved_has_ipv6 && echo 有 || echo 无)"
+
+    ui_section "将写入的上游 DNS（明文）"
+    local d
+    for d in $(_resolved_upstream_dns); do
+        printf '  %s%s%s\n' "$C_BCYAN" "$d" "$C_RESET"
+    done
 
     ui_section "将执行"
-    printf '  1. 写入 %s（沿用当前上游 DNS）\n' "$RESOLVED_OUR_DROPIN"
+    printf '  1. 写入 %s\n' "$RESOLVED_OUR_DROPIN"
     printf '  2. 启用并启动 systemd-resolved\n'
     printf '  3. 把 %s 指向 stub-resolv.conf\n' "${RESOLV_CONF:-/etc/resolv.conf}"
     printf '  4. 真实查询验证，失败自动回滚\n'
@@ -7469,7 +7483,7 @@ resolved_enable() {
     fi
 
     ui_section "不会改动"
-    printf '  %s上游 DNS 地址按现状保留，不换成公共 DNS%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s不启用 DoT，只走明文 53 端口%s\n' "$C_DIM" "$C_RESET"
     printf '  %s不修改 %s（systemd 的 conffile）%s\n' "$C_DIM" "$RESOLVED_CONF_FILE" "$C_RESET"
     if ((!nss_ok)); then
         printf '\n'
@@ -7523,7 +7537,7 @@ resolved_enable() {
         log_ok "已安装 systemd-resolved"
     fi
 
-    # ---- 2. 写 drop-in（沿用当前上游）----
+    # ---- 2. 写 drop-in ----
     ui_section "写入配置"
     local dns
     dns="$(_resolved_upstream_dns | tr '\n' ' ')"
@@ -7535,11 +7549,7 @@ resolved_enable() {
         module_end
         return 1
     fi
-    if [[ -n "${dns// /}" ]]; then
-        log_ok "已写入上游 DNS: $dns"
-    else
-        log_ok "已写入配置（未读到上游 DNS，沿用 resolved 默认）"
-    fi
+    log_ok "已写入上游 DNS: $dns"
 
     # ---- 3. 启用并启动 ----
     ui_section "启动服务"
@@ -7652,6 +7662,7 @@ resolved_enable() {
     ui_section "完成"
     ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
     ui_kv "上游 DNS" "$(_resolved_upstream_dns | tr '\n' ' ' | sed 's/ *$//')"
+    ui_kv "传输方式" "明文 53（未启用 DoT）"
     if ! _resolved_nss_ok; then
         printf '\n'
         log_warn "nsswitch.conf 里没有 resolve，普通程序仍不会使用 systemd-resolved。"
