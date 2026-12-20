@@ -636,8 +636,18 @@ _time_ntp_servers_write() {
 
     conf="$(_time_ntp_conf "$impl")" || return 1
 
-    # ---- timesyncd：写 drop-in ----
+    # ---- timesyncd：全新部署，删掉主配置与全部 drop-in 再写一份 ----
     if [[ "$impl" == "systemd-timesyncd" ]]; then
+        if [[ -r "$TIME_TIMESYNCD_CONF" ]]; then
+            if rm -f "$TIME_TIMESYNCD_CONF"; then
+                log_ok "已删除 $TIME_TIMESYNCD_CONF"
+            else
+                log_err "删除 $TIME_TIMESYNCD_CONF 失败"
+                return 1
+            fi
+        fi
+        files_clear_dir "$(dirname "$conf")" "$conf"
+
         mkdir -p "$(dirname "$conf")" || return 1
         tmp="$(mktemp)" || return 1
         {
@@ -737,24 +747,35 @@ _time_ntp_stale_block_clear() {
 }
 
 _time_ntp_conf_snapshot() {
-    local conf
+    local impl="$1" conf
     TIME_SRV_SNAP_DIR=''
-    TIME_SRV_SNAP_EXISTED=''
-    TIME_SRV_SNAP_STALE_EXISTED=''
-    TIME_SRV_CONF="$(_time_ntp_conf "$1")" || return 1
+    TIME_SRV_CONF="$(_time_ntp_conf "$impl")" || return 1
     conf="$TIME_SRV_CONF"
 
     TIME_SRV_SNAP_DIR="$(mktemp -d 2>/dev/null)" || return 1
-    if [[ -e "$conf" ]]; then
-        TIME_SRV_SNAP_EXISTED=1
-        cp -a "$conf" "$TIME_SRV_SNAP_DIR/conf" 2>/dev/null || return 1
+
+    # timesyncd 走全新部署：主配置与整个 drop-in 目录都会被清空，
+    # 所以现场必须整份记下来，不能只记我们自己那一个文件。
+    if [[ "$impl" == "systemd-timesyncd" ]]; then
+        # 目标文件无条件列入（即使还不存在）：回滚要把它删掉
+        local -a victims=("$TIME_TIMESYNCD_CONF" "$conf")
+        local f
+        shopt -s nullglob
+        for f in "$(dirname "$conf")"/*; do
+            [[ -f "$f" ]] || continue
+            [[ "$f" == "$conf" ]] && continue
+            victims+=("$f")
+        done
+        shopt -u nullglob
+        files_snapshot "$TIME_SRV_SNAP_DIR/conf" "${victims[@]}" || {
+            rm -rf "$TIME_SRV_SNAP_DIR"; TIME_SRV_SNAP_DIR=''; return 1
+        }
+        return 0
     fi
 
-    # 主配置里若有旧版残留的标记块，撤销时会被改动，一并备份
-    if _time_ntp_stale_block "$1"; then
-        TIME_SRV_SNAP_STALE_EXISTED=1
-        cp -a "$TIME_TIMESYNCD_CONF" "$TIME_SRV_SNAP_DIR/stale_conf" 2>/dev/null \
-            || { rm -rf "$TIME_SRV_SNAP_DIR"; TIME_SRV_SNAP_DIR=''; return 1; }
+    # chrony / ntpd 只动标记块，主配置整份备份即可
+    if [[ -e "$conf" ]]; then
+        cp -a "$conf" "$TIME_SRV_SNAP_DIR/conf" 2>/dev/null || return 1
     fi
     return 0
 }
@@ -767,15 +788,18 @@ _time_ntp_conf_snapshot_cleanup() {
 
 _time_ntp_conf_rollback() {
     [[ -n "${TIME_SRV_SNAP_DIR:-}" && -d "${TIME_SRV_SNAP_DIR:-}" ]] || return 0
-    if [[ -n "${TIME_SRV_SNAP_EXISTED:-}" ]]; then
+
+    if [[ -d "$TIME_SRV_SNAP_DIR/conf" ]]; then
+        # timesyncd 的整目录快照
+        files_restore "$TIME_SRV_SNAP_DIR/conf"
+    elif [[ -e "$TIME_SRV_SNAP_DIR/conf" ]]; then
+        # chrony / ntpd 的单文件快照
         mkdir -p "$(dirname "$TIME_SRV_CONF")" 2>/dev/null
         cp -a "$TIME_SRV_SNAP_DIR/conf" "$TIME_SRV_CONF" 2>/dev/null || true
     else
-        rm -f "$TIME_SRV_CONF"      # 原本没有就得删掉，不能留个我们建的文件
+        rm -f "$TIME_SRV_CONF"
     fi
-    if [[ -n "${TIME_SRV_SNAP_STALE_EXISTED:-}" ]]; then
-        cp -a "$TIME_SRV_SNAP_DIR/stale_conf" "$TIME_TIMESYNCD_CONF" 2>/dev/null || true
-    fi
+
     _time_ntp_conf_snapshot_cleanup
     return 0
 }
@@ -1061,13 +1085,23 @@ time_ntp_server() {
             "$C_DIM" "$C_RESET"
     fi
 
-    # 主配置里若有旧版残留的标记块，撤销时会被清掉 —— 提前说清楚
-    local stale=0
-    _time_ntp_stale_block "$impl" && stale=1
-    if (( stale )); then
-        ui_section "将清理"
-        printf '  %s-%s %s 中本工具写的那一段（旧版本残留）\n' \
-            "$C_RED" "$C_RESET" "$TIME_TIMESYNCD_CONF"
+    # timesyncd 走全新部署：主配置与整个 drop-in 目录都会被清空
+    if [[ "$impl" == "systemd-timesyncd" ]]; then
+        ui_section "将删除的配置（全新部署）"
+        local found_conf=0 cf
+        if [[ -e "$TIME_TIMESYNCD_CONF" ]]; then
+            found_conf=1
+            printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TIME_TIMESYNCD_CONF"
+        fi
+        shopt -s nullglob
+        for cf in "$(dirname "$conf")"/*; do
+            [[ -f "$cf" ]] || continue
+            found_conf=1
+            printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$cf"
+        done
+        shopt -u nullglob
+        ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+        printf '  %s原有的服务器设置不会保留，全部换成下面这些%s\n' "$C_DIM" "$C_RESET"
     fi
 
     ui_section "将备份（仅失败回滚用，成功后删除）"
@@ -1107,15 +1141,6 @@ time_ntp_server() {
         return 1
     fi
     log_ok "已写入 $conf"
-
-    # 旧残留一并清掉：留着它在「恢复默认」删掉 drop-in 之后会重新生效
-    if (( stale )); then
-        if _time_ntp_stale_block_clear; then
-            log_ok "已清理 $TIME_TIMESYNCD_CONF 中的旧配置残留"
-        else
-            log_warn "清理 $TIME_TIMESYNCD_CONF 中的旧配置残留失败，请手动检查。"
-        fi
-    fi
 
     # ---- 验证 ----
     if ! mode="$(_time_ntp_servers_verify "$impl" "$servers")"; then

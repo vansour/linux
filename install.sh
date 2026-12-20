@@ -157,6 +157,70 @@ install_keep_mode() {
     install -m "$mode" "$src" "$dest"
 }
 
+# ------------------------------------------------------------
+# 配置文件整份替换的三件套：快照 / 清空 / 还原
+#
+# 用于「全新部署」语义的模块：删掉主配置与所有同类文件，只写自己那份。
+# 快照落到 $1 指定的目录，逐项记录每个文件原本是否存在，还原时
+# 存在的按字节放回、原本没有的删掉 —— 不能一律 cp 回来，否则会凭空
+# 造出原本不存在的文件。
+#
+# files_snapshot <快照目录> <文件...>
+#   → 快照目录下 items 记录路径与存在标记，data/N 存原始内容
+# files_restore <快照目录>
+files_snapshot() {
+    local snap="$1"; shift
+    rm -rf "$snap"
+    mkdir -p "$snap/data" || return 1
+    : >"$snap/items"
+
+    local f n=0
+    for f in "$@"; do
+        n=$((n + 1))
+        if [[ -e "$f" || -L "$f" ]]; then
+            cp -a "$f" "$snap/data/$n" 2>/dev/null || return 1
+            printf '%s\t1\n' "$f" >>"$snap/items"
+        else
+            printf '%s\t0\n' "$f" >>"$snap/items"
+        fi
+    done
+    return 0
+}
+
+files_restore() {
+    local snap="$1"
+    [[ -d "$snap" ]] || return 0
+
+    local f existed n=0
+    while IFS=$'\t' read -r f existed; do
+        [[ -n "$f" ]] || continue
+        n=$((n + 1))
+        if [[ "$existed" == "1" ]]; then
+            mkdir -p "$(dirname "$f")" 2>/dev/null
+            rm -f "$f"
+            cp -a "$snap/data/$n" "$f" 2>/dev/null || true
+        else
+            rm -f "$f"
+        fi
+    done <"$snap/items"
+    return 0
+}
+
+# 清掉一个配置目录下的全部内容（保留目录本身 —— 它的属主与权限
+# 可能被管理员改过）。$2 指定要保留的文件名（本模块自己那份）。
+files_clear_dir() {
+    local dir="$1" keep="${2:-}" f
+    [[ -d "$dir" ]] || return 0
+
+    shopt -s nullglob
+    for f in "$dir"/*; do
+        [[ -n "$keep" && "$f" == "$keep" ]] && continue
+        rm -f "$f" 2>/dev/null || true
+    done
+    shopt -u nullglob
+    return 0
+}
+
 # 执行命令并记录到日志（失败返回非 0，由调用方决定如何处理）
 run_cmd() {
     log_debug "执行: $*"
@@ -2492,21 +2556,6 @@ SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.conf}"
 SYSCTL_D="${SYSCTL_D:-/etc/sysctl.d}"
 NET_CONF="${NET_CONF:-$SYSCTL_D/99-vansour.conf}"
 
-# 本脚本管理的参数。/etc/sysctl.conf 不能整个删（可能还存着与本功能
-# 无关的设置），只能把它里面命中这些参数的行注释掉。
-NET_MANAGED_PARAMS=(
-    net.ipv4.tcp_congestion_control net.core.default_qdisc
-    net.core.rmem_max net.core.wmem_max
-    net.ipv4.tcp_rmem net.ipv4.tcp_wmem
-    net.core.somaxconn net.core.netdev_max_backlog
-    net.ipv4.tcp_max_syn_backlog net.ipv4.ip_local_port_range
-    net.ipv4.tcp_notsent_lowat net.ipv4.tcp_slow_start_after_idle
-    net.ipv4.tcp_max_tw_buckets net.ipv4.tcp_tw_reuse
-    net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing
-    net.ipv4.tcp_syncookies net.ipv4.tcp_fin_timeout
-    fs.file-max
-)
-
 _bbr_in_list() {
     local needle="$1"; shift
     local p
@@ -2525,25 +2574,6 @@ _net_list_conflicts() {
         printf '%s\n' "$f"
     done
     shopt -u nullglob
-}
-
-# /etc/sysctl.conf 里命中受管参数的行号。
-# 该文件在 sysctl --system 的加载顺序里排在最后，优先级高于 sysctl.d/，
-# 不处理会直接盖掉新配置。Debian 13 起这个文件通常不存在，那就无事可做。
-_net_list_sysctl_conf_lines() {
-    local line key stripped n=0
-    [[ -r "$SYSCTL_CONF" ]] || return 0
-    while IFS= read -r line; do
-        n=$(( n + 1 ))
-        stripped="${line%%#*}"
-        stripped="$(printf '%s' "$stripped" | tr -d '[:space:]')"
-        [[ -z "$stripped" ]] && continue
-        key="${stripped%%=*}"
-        [[ "$key" == "$stripped" ]] && continue
-        if _bbr_in_list "$key" "${NET_MANAGED_PARAMS[@]}"; then
-            printf '%s\n' "$n"
-        fi
-    done <"$SYSCTL_CONF"
 }
 
 # ------------------------------------------------------------
@@ -2681,9 +2711,12 @@ _net_rollback() {
     done
     shopt -u nullglob
 
-    # 还原 /etc/sysctl.conf
-    [[ -e "$NET_SNAP_DIR/_sysctl_conf" ]] \
-        && cp -a "$NET_SNAP_DIR/_sysctl_conf" "$SYSCTL_CONF" 2>/dev/null
+    # 还原 /etc/sysctl.conf（原本没有就得删掉，不能留个我们没建的文件）
+    if [[ -e "$NET_SNAP_DIR/_sysctl_conf" ]]; then
+        cp -a "$NET_SNAP_DIR/_sysctl_conf" "$SYSCTL_CONF" 2>/dev/null
+    else
+        rm -f "$SYSCTL_CONF"
+    fi
 
     # 还原我们自己的管理文件（本来没有就删掉）
     if [[ -e "$NET_SNAP_DIR/_ours" ]]; then
@@ -2814,11 +2847,6 @@ net_deploy() {
         [[ -n "$f" ]] && victims+=("$f")
     done < <(_net_list_conflicts)
 
-    local conf_lines=()
-    while IFS= read -r n; do
-        [[ -n "$n" ]] && conf_lines+=("$n")
-    done < <(_net_list_sysctl_conf_lines)
-
     # ---- 预览 ----
     module_begin "确认变更"
     ui_section "计算依据"
@@ -2838,13 +2866,11 @@ net_deploy() {
 
     printf '  %s不带 .conf 的文件（如 README.sysctl）不属于配置文件，不在删除范围。%s\n' "$C_DIM" "$C_RESET"
 
-    if (( ${#conf_lines[@]} > 0 )); then
-        ui_section "$SYSCTL_CONF 中将被注释的行"
-        for n in "${conf_lines[@]}"; do
-            printf '  %s#%s %s\n' "$C_YELLOW" "$n" "$(sed -n "${n}p" "$SYSCTL_CONF")"
-        done
-        printf '  %s该文件在加载顺序上排在 sysctl.d/ 之后，不处理会盖掉新配置。%s\n' "$C_DIM" "$C_RESET"
-        printf '  %s不能整个删除：里面可能还有与本功能无关的设置。%s\n' "$C_DIM" "$C_RESET"
+    if [[ -e "$SYSCTL_CONF" ]]; then
+        ui_section "将要删除"
+        printf '  %s-%s %s（在加载顺序上排在 sysctl.d/ 之后，会盖掉新配置）\n' \
+            "$C_RED" "$C_RESET" "$SYSCTL_CONF"
+        printf '  %s其中与本功能无关的设置也会一并丢弃。%s\n' "$C_DIM" "$C_RESET"
     fi
 
     ui_section "将要写入 $NET_CONF"
@@ -2868,19 +2894,12 @@ net_deploy() {
         if rm -f "$f"; then log_ok "已删除 $f"; else log_err "删除失败: $f"; fi
     done
 
-    if (( ${#conf_lines[@]} > 0 )); then
-        local tmp
-        tmp="$(mktemp)"
-        if awk -v lines="${conf_lines[*]}" '
-            BEGIN { n = split(lines, a, " "); for (i=1;i<=n;i++) skip[a[i]] = 1 }
-            skip[NR] { printf "# [linux-toolkit] 被网络配置覆盖: %s\n", $0; next }
-            { print }
-        ' "$SYSCTL_CONF" >"$tmp" && install_keep_mode "$tmp" "$SYSCTL_CONF"; then
-            log_ok "已注释 $SYSCTL_CONF 中 ${#conf_lines[@]} 行冲突设置"
+    if [[ -e "$SYSCTL_CONF" ]]; then
+        if rm -f "$SYSCTL_CONF"; then
+            log_ok "已删除 $SYSCTL_CONF"
         else
-            log_warn "注释 $SYSCTL_CONF 失败，其中的冲突设置可能盖住新配置。"
+            log_err "删除 $SYSCTL_CONF 失败，其中的设置可能盖住新配置。"
         fi
-        rm -f "$tmp"
     fi
 
     mkdir -p "$(dirname "$NET_CONF")"
@@ -4407,8 +4426,18 @@ _time_ntp_servers_write() {
 
     conf="$(_time_ntp_conf "$impl")" || return 1
 
-    # ---- timesyncd：写 drop-in ----
+    # ---- timesyncd：全新部署，删掉主配置与全部 drop-in 再写一份 ----
     if [[ "$impl" == "systemd-timesyncd" ]]; then
+        if [[ -r "$TIME_TIMESYNCD_CONF" ]]; then
+            if rm -f "$TIME_TIMESYNCD_CONF"; then
+                log_ok "已删除 $TIME_TIMESYNCD_CONF"
+            else
+                log_err "删除 $TIME_TIMESYNCD_CONF 失败"
+                return 1
+            fi
+        fi
+        files_clear_dir "$(dirname "$conf")" "$conf"
+
         mkdir -p "$(dirname "$conf")" || return 1
         tmp="$(mktemp)" || return 1
         {
@@ -4508,24 +4537,35 @@ _time_ntp_stale_block_clear() {
 }
 
 _time_ntp_conf_snapshot() {
-    local conf
+    local impl="$1" conf
     TIME_SRV_SNAP_DIR=''
-    TIME_SRV_SNAP_EXISTED=''
-    TIME_SRV_SNAP_STALE_EXISTED=''
-    TIME_SRV_CONF="$(_time_ntp_conf "$1")" || return 1
+    TIME_SRV_CONF="$(_time_ntp_conf "$impl")" || return 1
     conf="$TIME_SRV_CONF"
 
     TIME_SRV_SNAP_DIR="$(mktemp -d 2>/dev/null)" || return 1
-    if [[ -e "$conf" ]]; then
-        TIME_SRV_SNAP_EXISTED=1
-        cp -a "$conf" "$TIME_SRV_SNAP_DIR/conf" 2>/dev/null || return 1
+
+    # timesyncd 走全新部署：主配置与整个 drop-in 目录都会被清空，
+    # 所以现场必须整份记下来，不能只记我们自己那一个文件。
+    if [[ "$impl" == "systemd-timesyncd" ]]; then
+        # 目标文件无条件列入（即使还不存在）：回滚要把它删掉
+        local -a victims=("$TIME_TIMESYNCD_CONF" "$conf")
+        local f
+        shopt -s nullglob
+        for f in "$(dirname "$conf")"/*; do
+            [[ -f "$f" ]] || continue
+            [[ "$f" == "$conf" ]] && continue
+            victims+=("$f")
+        done
+        shopt -u nullglob
+        files_snapshot "$TIME_SRV_SNAP_DIR/conf" "${victims[@]}" || {
+            rm -rf "$TIME_SRV_SNAP_DIR"; TIME_SRV_SNAP_DIR=''; return 1
+        }
+        return 0
     fi
 
-    # 主配置里若有旧版残留的标记块，撤销时会被改动，一并备份
-    if _time_ntp_stale_block "$1"; then
-        TIME_SRV_SNAP_STALE_EXISTED=1
-        cp -a "$TIME_TIMESYNCD_CONF" "$TIME_SRV_SNAP_DIR/stale_conf" 2>/dev/null \
-            || { rm -rf "$TIME_SRV_SNAP_DIR"; TIME_SRV_SNAP_DIR=''; return 1; }
+    # chrony / ntpd 只动标记块，主配置整份备份即可
+    if [[ -e "$conf" ]]; then
+        cp -a "$conf" "$TIME_SRV_SNAP_DIR/conf" 2>/dev/null || return 1
     fi
     return 0
 }
@@ -4538,15 +4578,18 @@ _time_ntp_conf_snapshot_cleanup() {
 
 _time_ntp_conf_rollback() {
     [[ -n "${TIME_SRV_SNAP_DIR:-}" && -d "${TIME_SRV_SNAP_DIR:-}" ]] || return 0
-    if [[ -n "${TIME_SRV_SNAP_EXISTED:-}" ]]; then
+
+    if [[ -d "$TIME_SRV_SNAP_DIR/conf" ]]; then
+        # timesyncd 的整目录快照
+        files_restore "$TIME_SRV_SNAP_DIR/conf"
+    elif [[ -e "$TIME_SRV_SNAP_DIR/conf" ]]; then
+        # chrony / ntpd 的单文件快照
         mkdir -p "$(dirname "$TIME_SRV_CONF")" 2>/dev/null
         cp -a "$TIME_SRV_SNAP_DIR/conf" "$TIME_SRV_CONF" 2>/dev/null || true
     else
-        rm -f "$TIME_SRV_CONF"      # 原本没有就得删掉，不能留个我们建的文件
+        rm -f "$TIME_SRV_CONF"
     fi
-    if [[ -n "${TIME_SRV_SNAP_STALE_EXISTED:-}" ]]; then
-        cp -a "$TIME_SRV_SNAP_DIR/stale_conf" "$TIME_TIMESYNCD_CONF" 2>/dev/null || true
-    fi
+
     _time_ntp_conf_snapshot_cleanup
     return 0
 }
@@ -4832,13 +4875,23 @@ time_ntp_server() {
             "$C_DIM" "$C_RESET"
     fi
 
-    # 主配置里若有旧版残留的标记块，撤销时会被清掉 —— 提前说清楚
-    local stale=0
-    _time_ntp_stale_block "$impl" && stale=1
-    if (( stale )); then
-        ui_section "将清理"
-        printf '  %s-%s %s 中本工具写的那一段（旧版本残留）\n' \
-            "$C_RED" "$C_RESET" "$TIME_TIMESYNCD_CONF"
+    # timesyncd 走全新部署：主配置与整个 drop-in 目录都会被清空
+    if [[ "$impl" == "systemd-timesyncd" ]]; then
+        ui_section "将删除的配置（全新部署）"
+        local found_conf=0 cf
+        if [[ -e "$TIME_TIMESYNCD_CONF" ]]; then
+            found_conf=1
+            printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TIME_TIMESYNCD_CONF"
+        fi
+        shopt -s nullglob
+        for cf in "$(dirname "$conf")"/*; do
+            [[ -f "$cf" ]] || continue
+            found_conf=1
+            printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$cf"
+        done
+        shopt -u nullglob
+        ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+        printf '  %s原有的服务器设置不会保留，全部换成下面这些%s\n' "$C_DIM" "$C_RESET"
     fi
 
     ui_section "将备份（仅失败回滚用，成功后删除）"
@@ -4878,15 +4931,6 @@ time_ntp_server() {
         return 1
     fi
     log_ok "已写入 $conf"
-
-    # 旧残留一并清掉：留着它在「恢复默认」删掉 drop-in 之后会重新生效
-    if (( stale )); then
-        if _time_ntp_stale_block_clear; then
-            log_ok "已清理 $TIME_TIMESYNCD_CONF 中的旧配置残留"
-        else
-            log_warn "清理 $TIME_TIMESYNCD_CONF 中的旧配置残留失败，请手动检查。"
-        fi
-    fi
 
     # ---- 验证 ----
     if ! mode="$(_time_ntp_servers_verify "$impl" "$servers")"; then
@@ -6178,18 +6222,6 @@ _netd_purge_guard() {
     return 0
 }
 
-# 冲突配置文件（/etc/systemd/network 下不是我们写的那些）。
-# 它们会在 networkd 启动时生效，可能与新生成的配置抢同一条链路。
-_netd_conflict_confs() {
-    local f
-    shopt -s nullglob
-    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
-        [[ "$f" == "$NETD_NETWORK_DIR"/99-vansour-* ]] && continue
-        printf '%s\n' "$f"
-    done
-    shopt -u nullglob
-}
-
 # ============================================================
 # 现场快照 / 回滚
 #
@@ -6478,27 +6510,14 @@ _netd_plan() {
     NETD_PLAN_DEVS=()
     NETD_PLAN_MODES=()
     NETD_PLAN_FILES=()
-    NETD_PLAN_MANAGED=()     # 已由 networkd 管理、无需重写的链路
 
     local dev
     while IFS= read -r dev; do
         [[ -n "$dev" ]] || continue
         NETD_PLAN_DEVS+=("$dev")
-        if [[ -n "$(_netd_managed_file "$dev")" ]]; then
-            NETD_PLAN_MANAGED+=("$dev")
-        fi
         NETD_PLAN_MODES+=("$(_netd_dhcp_mode "$dev")")
         NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/50-vansour-$dev.network")
     done < <(_netd_phys_links)
-    return 0
-}
-
-# 已由 networkd 管理的链路，其地址配置本来就在生效，重写风险大于收益。
-_netd_needs_file() {
-    local dev="$1" i
-    for i in "${!NETD_PLAN_MANAGED[@]}"; do
-        [[ "${NETD_PLAN_MANAGED[i]}" == "$dev" ]] && return 1
-    done
     return 0
 }
 
@@ -6588,18 +6607,23 @@ netd_enable() {
 
     # ---- 预览 ----
     module_begin "启用 systemd-networkd · 确认"
+    ui_section "将删除的配置（全新部署）"
+    local f found_victim=0
+    shopt -s nullglob
+    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
+        found_victim=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_victim)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+
     ui_section "将生成的配置"
     local i dev mode
     for i in "${!NETD_PLAN_DEVS[@]}"; do
         dev="${NETD_PLAN_DEVS[i]}"
         mode="${NETD_PLAN_MODES[i]}"
-        if _netd_needs_file "$dev"; then
-            printf '  %s+%s %s（%s）\n' "$C_GREEN" "$C_RESET" "${NETD_PLAN_FILES[i]}" \
-                "$([[ "$mode" == dhcp ]] && echo DHCP || echo 静态，复刻当前地址)"
-        else
-            printf '  %s=%s %s 已由 networkd 管理，保持原文件不动\n' \
-                "$C_DIM" "$C_RESET" "$dev"
-        fi
+        printf '  %s+%s %s（%s）\n' "$C_GREEN" "$C_RESET" "${NETD_PLAN_FILES[i]}" \
+            "$([[ "$mode" == dhcp ]] && echo DHCP || echo 静态，复刻当前地址)"
     done
 
     ui_section "将停止并卸载的冲突服务"
@@ -6649,12 +6673,28 @@ netd_enable() {
         return 1
     }
 
-    # ---- 1. 生成配置 ----
-    ui_section "生成配置"
+    # ---- 1. 清空原有配置，按当前状态重新生成 ----
+    # 全新部署语义：目录里的 .network / .netdev 全部删掉再写。
+    # 保留别人的配置文件是没有意义的 —— 它们与新生成的抢同一条链路，
+    # 谁生效取决于文件名排序，而排序不是用户能一眼看出来的东西。
+    ui_section "清空并生成配置"
+    local f
+    shopt -s nullglob
+    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
+        if rm -f "$f"; then
+            log_ok "已删除 $f"
+        else
+            log_err "删除 $f 失败，正在回滚..."
+            _netd_rollback
+            module_end
+            return 1
+        fi
+    done
+    shopt -u nullglob
+
     local file
     for i in "${!NETD_PLAN_DEVS[@]}"; do
         dev="${NETD_PLAN_DEVS[i]}"
-        _netd_needs_file "$dev" || continue
         file="${NETD_PLAN_FILES[i]}"
         mkdir -p "$NETD_NETWORK_DIR"
         if ! _netd_write_file "$dev" "${NETD_PLAN_MODES[i]}" "$file"; then
@@ -7060,13 +7100,20 @@ _resolved_snapshot() {
         printf '0\n' >"$dir/resolved_was_active"
     fi
 
-    # 本工具写过的 drop-in（含用户可能手改过的版本）
-    if [[ -e "$RESOLVED_OUR_DROPIN" ]]; then
-        cp -a "$RESOLVED_OUR_DROPIN" "$dir/our_dropin" 2>/dev/null || true
-        printf '1\n' >"$dir/our_dropin_existed"
-    else
-        printf '0\n' >"$dir/our_dropin_existed"
-    fi
+    # 主配置与 drop-in 目录下的全部文件。启用时两者都会被删掉换成本
+    # 工具的一份，回滚必须原样放回 —— 包括别的工具写的 drop-in。
+    # 主配置与我们自己的目标文件必须无条件列入（即使还不存在）——
+    # 回滚要负责把它们删掉，只记「当时存在的文件」会漏掉我们新建的那份。
+    local -a victims=("$RESOLVED_CONF_FILE" "$RESOLVED_OUR_DROPIN")
+    local f
+    shopt -s nullglob
+    for f in "$RESOLVED_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        [[ "$f" == "$RESOLVED_OUR_DROPIN" ]] && continue
+        victims+=("$f")
+    done
+    shopt -u nullglob
+    files_snapshot "$dir/conf" "${victims[@]}" || return 1
 
     # 冲突单元与软件包
     : >"$dir/units"
@@ -7134,14 +7181,8 @@ _resolved_rollback() {
         rm -f "$r"
     fi
 
-    # 2) 本工具写的 drop-in 还原
-    if [[ -e "$dir/our_dropin_existed" ]] && [[ "$(cat "$dir/our_dropin_existed")" == "1" ]]; then
-        mkdir -p "$(dirname "$RESOLVED_OUR_DROPIN")" 2>/dev/null
-        cp -a "$dir/our_dropin" "$RESOLVED_OUR_DROPIN" 2>/dev/null || true
-    else
-        rm -f "$RESOLVED_OUR_DROPIN"
-        rmdir "$RESOLVED_DROPIN_DIR" 2>/dev/null || true
-    fi
+    # 2) 主配置与 drop-in 全部还原（原本没有的会被删掉）
+    files_restore "$dir/conf"
 
     # 3) 重装软件包（在恢复单元状态之前，否则 start 找不到单元）
     local specs=() names=() spec
@@ -7210,13 +7251,15 @@ _resolved_watchdog_arm() {
     {
         printf '#!/usr/bin/env bash\nset -uo pipefail\n'
         declare -f have_cmd log_info log_warn log_ok log_err log_debug \
-                    _resolved_active _resolved_rollback _ts _log_write _log_rotate
+                    _resolved_active _resolved_rollback \
+                    files_restore _ts _log_write _log_rotate
         # 脚本带 set -u：每个被引用的变量都必须有确定的值，少一个就当场退出，
         # 保护等于没有。
         printf 'RESOLVED_STATE_DIR=%q\n' "$RESOLVED_STATE_DIR"
         printf 'RESOLV_CONF=%q\n' "${RESOLV_CONF:-/etc/resolv.conf}"
         printf 'RESOLVED_OUR_DROPIN=%q\n' "$RESOLVED_OUR_DROPIN"
         printf 'RESOLVED_DROPIN_DIR=%q\n' "$RESOLVED_DROPIN_DIR"
+        printf 'RESOLVED_CONF_FILE=%q\n' "$RESOLVED_CONF_FILE"
         printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
         printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
             "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
@@ -7415,7 +7458,8 @@ resolved_enable() {
     module_begin "启用 systemd-resolved"
 
     # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启解析服务
-    if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] && _resolved_probe_system; then
+    if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] \
+       && [[ ! -e "$RESOLVED_CONF_FILE" ]] && _resolved_probe_system; then
         log_info "systemd-resolved 已经在运行，resolv.conf 已指向 stub，解析正常。"
         log_info "无需重复启用；上游 DNS 固定为 Cloudflare + Google，由本模块写入的"
         log_info "$RESOLVED_OUR_DROPIN 决定。"
@@ -7482,9 +7526,25 @@ resolved_enable() {
         fi
     fi
 
+    ui_section "将删除的配置（全新部署）"
+    local found_conf=0 cf
+    if [[ -e "$RESOLVED_CONF_FILE" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$RESOLVED_CONF_FILE"
+    fi
+    shopt -s nullglob
+    for cf in "$RESOLVED_DROPIN_DIR"/*; do
+        [[ -f "$cf" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$cf"
+    done
+    shopt -u nullglob
+    ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+
     ui_section "不会改动"
     printf '  %s不启用 DoT，只走明文 53 端口%s\n' "$C_DIM" "$C_RESET"
-    printf '  %s不修改 %s（systemd 的 conffile）%s\n' "$C_DIM" "$RESOLVED_CONF_FILE" "$C_RESET"
+    printf '  %s%s 会改成指向 stub 的符号链接（原内容已快照）%s\n' \
+        "$C_DIM" "${RESOLV_CONF:-/etc/resolv.conf}" "$C_RESET"
     if ((!nss_ok)); then
         printf '\n'
         log_warn "nsswitch.conf 的 hosts 行没有 resolve，普通程序不会走 resolved。"
@@ -7537,8 +7597,16 @@ resolved_enable() {
         log_ok "已安装 systemd-resolved"
     fi
 
-    # ---- 2. 写 drop-in ----
-    ui_section "写入配置"
+    # ---- 2. 清空原有配置，再写我们那一份 ----
+    # 全新部署语义：主配置与 drop-in 目录下的所有文件都删掉，只留
+    # $RESOLVED_OUR_DROPIN。保留主配置的话，它的 DNS= 会被 drop-in
+    # 覆盖（同名键后者胜），但其它键会继续生效，等于配置来自两处，
+    # 排查时很难判断到底以谁为准。
+    ui_section "清空并写入配置"
+    rm -f "$RESOLVED_CONF_FILE" 2>/dev/null || true
+    files_clear_dir "$RESOLVED_DROPIN_DIR"
+    log_ok "已清空 $RESOLVED_CONF_FILE 与 $RESOLVED_DROPIN_DIR"
+
     local dns
     dns="$(_resolved_upstream_dns | tr '\n' ' ')"
     dns="${dns% }"
@@ -7706,9 +7774,9 @@ register_module "resolved" "systemd-resolved" "menu_resolved" "启用 systemd-re
 # 不因为它慢就回滚。
 # ============================================================
 
+TSYNC_MAIN_CONF="${TSYNC_MAIN_CONF:-/etc/systemd/timesyncd.conf}"
 TSYNC_DROPIN_DIR="${TSYNC_DROPIN_DIR:-/etc/systemd/timesyncd.conf.d}"
 TSYNC_OUR_DROPIN="${TSYNC_OUR_DROPIN:-$TSYNC_DROPIN_DIR/99-vansour.conf}"
-TSYNC_LEGACY_DROPIN="${TSYNC_LEGACY_DROPIN:-$TSYNC_DROPIN_DIR/99-linux-toolkit.conf}"
 TSYNC_STATE_DIR="${TSYNC_STATE_DIR:-/run/vansour-timesyncd}"
 TSYNC_WATCHDOG_UNIT="${TSYNC_WATCHDOG_UNIT:-vansour-timesyncd-rollback}"
 TSYNC_WATCHDOG_DELAY="${TSYNC_WATCHDOG_DELAY:-120}"
@@ -7872,19 +7940,20 @@ _tsync_snapshot() {
     rm -rf "$dir"
     mkdir -p "$dir" || return 1
 
-    # 本工具的 drop-in，以及旧模块可能留下的那份
-    if [[ -e "$TSYNC_OUR_DROPIN" ]]; then
-        cp -a "$TSYNC_OUR_DROPIN" "$dir/our_dropin" 2>/dev/null || return 1
-        printf '1\n' >"$dir/our_existed"
-    else
-        printf '0\n' >"$dir/our_existed"
-    fi
-    if [[ -e "$TSYNC_LEGACY_DROPIN" ]]; then
-        cp -a "$TSYNC_LEGACY_DROPIN" "$dir/legacy_dropin" 2>/dev/null || return 1
-        printf '1\n' >"$dir/legacy_existed"
-    else
-        printf '0\n' >"$dir/legacy_existed"
-    fi
+    # 主配置与 drop-in 目录下的全部文件。启用时两者都会被删掉换成本
+    # 工具的一份，所以回滚必须把这些原样放回 —— 包括别的工具写的 drop-in。
+    # 主配置与我们自己的目标文件必须无条件列入（即使还不存在）——
+    # 回滚要负责把它们删掉，只记「当时存在的文件」会漏掉我们新建的那份。
+    local -a victims=("$TSYNC_MAIN_CONF" "$TSYNC_OUR_DROPIN")
+    local f
+    shopt -s nullglob
+    for f in "$TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        [[ "$f" == "$TSYNC_OUR_DROPIN" ]] && continue
+        victims+=("$f")
+    done
+    shopt -u nullglob
+    files_snapshot "$dir/conf" "${victims[@]}" || return 1
 
     # 服务与 NTP 开关的原始状态
     state="$(systemctl is-enabled systemd-timesyncd 2>/dev/null || true)"
@@ -7949,20 +8018,8 @@ _tsync_rollback() {
 
     log_info "正在回滚到迁移前的状态..."
 
-    # 1) drop-in 还原
-    if [[ -e "$dir/our_existed" ]] && [[ "$(cat "$dir/our_existed")" == "1" ]]; then
-        mkdir -p "$TSYNC_DROPIN_DIR" 2>/dev/null
-        cp -a "$dir/our_dropin" "$TSYNC_OUR_DROPIN" 2>/dev/null || true
-    else
-        rm -f "$TSYNC_OUR_DROPIN"
-    fi
-    if [[ -e "$dir/legacy_existed" ]] && [[ "$(cat "$dir/legacy_existed")" == "1" ]]; then
-        mkdir -p "$TSYNC_DROPIN_DIR" 2>/dev/null
-        cp -a "$dir/legacy_dropin" "$TSYNC_LEGACY_DROPIN" 2>/dev/null || true
-    else
-        rm -f "$TSYNC_LEGACY_DROPIN"
-    fi
-    rmdir "$TSYNC_DROPIN_DIR" 2>/dev/null || true
+    # 1) 主配置与 drop-in 全部还原（原本没有的会被删掉）
+    files_restore "$dir/conf"
 
     # 2) 重装软件包
     while IFS= read -r spec; do
@@ -8036,12 +8093,12 @@ _tsync_watchdog_arm() {
         printf '#!/usr/bin/env bash\nset -uo pipefail\n'
         declare -f have_cmd log_info log_warn log_ok log_err log_debug \
                     _tsync_active _tsync_rollback _tsync_td_get \
-                    _ts _log_write _log_rotate
+                    files_restore _ts _log_write _log_rotate
         # 脚本带 set -u：每个被引用的变量都必须有确定的值，少一个就当场退出。
         printf 'TSYNC_STATE_DIR=%q\n' "$TSYNC_STATE_DIR"
+        printf 'TSYNC_MAIN_CONF=%q\n' "$TSYNC_MAIN_CONF"
         printf 'TSYNC_DROPIN_DIR=%q\n' "$TSYNC_DROPIN_DIR"
         printf 'TSYNC_OUR_DROPIN=%q\n' "$TSYNC_OUR_DROPIN"
-        printf 'TSYNC_LEGACY_DROPIN=%q\n' "$TSYNC_LEGACY_DROPIN"
         printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
         printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
             "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
@@ -8194,12 +8251,20 @@ timesyncd_status() {
     fi
     ((found)) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
 
-    ui_section "旧模块配置"
-    if [[ -e "$TSYNC_LEGACY_DROPIN" ]]; then
-        printf '  %s%s（启用时会移除，回滚则恢复）%s\n' "$C_YELLOW" "$TSYNC_LEGACY_DROPIN" "$C_RESET"
-    else
-        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+    ui_section "启用时将被清空的配置"
+    local found_conf=0 f
+    if [[ -e "$TSYNC_MAIN_CONF" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TSYNC_MAIN_CONF"
     fi
+    shopt -s nullglob
+    for f in "$TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_conf)) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
 
     module_end
 }
@@ -8222,6 +8287,7 @@ timesyncd_enable() {
 
     # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启校时服务
     if _tsync_active && _tsync_ntp_enabled && [[ -e "$TSYNC_OUR_DROPIN" ]] \
+       && [[ ! -e "$TSYNC_MAIN_CONF" ]] \
        && [[ "$(_tsync_ours)" == "${TSYNC_SERVERS[*]}" ]]; then
         log_info "systemd-timesyncd 已在运行，NTP 已启用，服务器已固定为 ${TSYNC_SERVERS[*]}。"
         log_info "无需重复启用。"
@@ -8267,10 +8333,21 @@ timesyncd_enable() {
     done
     ui_kv "文件" "$TSYNC_OUR_DROPIN"
 
-    if [[ -e "$TSYNC_LEGACY_DROPIN" ]]; then
-        ui_section "将移除的旧配置"
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TSYNC_LEGACY_DROPIN"
+    ui_section "将删除的配置（全新部署）"
+    local found_conf=0 f
+    if [[ -e "$TSYNC_MAIN_CONF" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TSYNC_MAIN_CONF"
     fi
+    shopt -s nullglob
+    for f in "$TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s原有的服务器设置不会保留，全部换成下面这两台%s\n' "$C_DIM" "$C_RESET"
 
     if ((${#units[@]})) || ((${#pkgs[@]})); then
         ui_section "将停止并卸载的冲突服务"
@@ -8338,8 +8415,15 @@ timesyncd_enable() {
         log_ok "已安装 systemd-timesyncd"
     fi
 
-    # ---- 2. 写 drop-in ----
-    ui_section "写入配置"
+    # ---- 2. 清空原有配置，再写我们那一份 ----
+    # 全新部署语义：主配置与 drop-in 目录下的所有文件都删掉，只留
+    # $TSYNC_OUR_DROPIN。留着主配置是没有意义的 —— NTP= 是追加语义，
+    # 主配置里的地址会并进来被优先尝试，等于「写死了又没写死」。
+    ui_section "清空并写入配置"
+    rm -f "$TSYNC_MAIN_CONF" 2>/dev/null || true
+    files_clear_dir "$TSYNC_DROPIN_DIR"
+    log_ok "已清空 $TSYNC_MAIN_CONF 与 $TSYNC_DROPIN_DIR"
+
     if ! _tsync_write_dropin "${TSYNC_SERVERS[@]}"; then
         log_err "写入 $TSYNC_OUR_DROPIN 失败，正在回滚..."
         _tsync_watchdog_cleanup
@@ -8348,16 +8432,6 @@ timesyncd_enable() {
         return 1
     fi
     log_ok "已写入服务器: ${TSYNC_SERVERS[*]}"
-
-    # 旧模块的 drop-in 与新配置并存会让「到底以谁为准」变得难查，
-    # 这里按冲突配置移除（快照里已有备份，回滚会放回去）。
-    if [[ -e "$TSYNC_LEGACY_DROPIN" ]]; then
-        if rm -f "$TSYNC_LEGACY_DROPIN"; then
-            log_ok "已移除旧配置 $TSYNC_LEGACY_DROPIN"
-        else
-            log_warn "移除 $TSYNC_LEGACY_DROPIN 失败，请手动检查"
-        fi
-    fi
 
     # ---- 3. 启动服务 + 打开 NTP ----
     ui_section "启动服务"

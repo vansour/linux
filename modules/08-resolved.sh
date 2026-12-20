@@ -260,13 +260,20 @@ _resolved_snapshot() {
         printf '0\n' >"$dir/resolved_was_active"
     fi
 
-    # 本工具写过的 drop-in（含用户可能手改过的版本）
-    if [[ -e "$RESOLVED_OUR_DROPIN" ]]; then
-        cp -a "$RESOLVED_OUR_DROPIN" "$dir/our_dropin" 2>/dev/null || true
-        printf '1\n' >"$dir/our_dropin_existed"
-    else
-        printf '0\n' >"$dir/our_dropin_existed"
-    fi
+    # 主配置与 drop-in 目录下的全部文件。启用时两者都会被删掉换成本
+    # 工具的一份，回滚必须原样放回 —— 包括别的工具写的 drop-in。
+    # 主配置与我们自己的目标文件必须无条件列入（即使还不存在）——
+    # 回滚要负责把它们删掉，只记「当时存在的文件」会漏掉我们新建的那份。
+    local -a victims=("$RESOLVED_CONF_FILE" "$RESOLVED_OUR_DROPIN")
+    local f
+    shopt -s nullglob
+    for f in "$RESOLVED_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        [[ "$f" == "$RESOLVED_OUR_DROPIN" ]] && continue
+        victims+=("$f")
+    done
+    shopt -u nullglob
+    files_snapshot "$dir/conf" "${victims[@]}" || return 1
 
     # 冲突单元与软件包
     : >"$dir/units"
@@ -334,14 +341,8 @@ _resolved_rollback() {
         rm -f "$r"
     fi
 
-    # 2) 本工具写的 drop-in 还原
-    if [[ -e "$dir/our_dropin_existed" ]] && [[ "$(cat "$dir/our_dropin_existed")" == "1" ]]; then
-        mkdir -p "$(dirname "$RESOLVED_OUR_DROPIN")" 2>/dev/null
-        cp -a "$dir/our_dropin" "$RESOLVED_OUR_DROPIN" 2>/dev/null || true
-    else
-        rm -f "$RESOLVED_OUR_DROPIN"
-        rmdir "$RESOLVED_DROPIN_DIR" 2>/dev/null || true
-    fi
+    # 2) 主配置与 drop-in 全部还原（原本没有的会被删掉）
+    files_restore "$dir/conf"
 
     # 3) 重装软件包（在恢复单元状态之前，否则 start 找不到单元）
     local specs=() names=() spec
@@ -410,13 +411,15 @@ _resolved_watchdog_arm() {
     {
         printf '#!/usr/bin/env bash\nset -uo pipefail\n'
         declare -f have_cmd log_info log_warn log_ok log_err log_debug \
-                    _resolved_active _resolved_rollback _ts _log_write _log_rotate
+                    _resolved_active _resolved_rollback \
+                    files_restore _ts _log_write _log_rotate
         # 脚本带 set -u：每个被引用的变量都必须有确定的值，少一个就当场退出，
         # 保护等于没有。
         printf 'RESOLVED_STATE_DIR=%q\n' "$RESOLVED_STATE_DIR"
         printf 'RESOLV_CONF=%q\n' "${RESOLV_CONF:-/etc/resolv.conf}"
         printf 'RESOLVED_OUR_DROPIN=%q\n' "$RESOLVED_OUR_DROPIN"
         printf 'RESOLVED_DROPIN_DIR=%q\n' "$RESOLVED_DROPIN_DIR"
+        printf 'RESOLVED_CONF_FILE=%q\n' "$RESOLVED_CONF_FILE"
         printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
         printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
             "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
@@ -615,7 +618,8 @@ resolved_enable() {
     module_begin "启用 systemd-resolved"
 
     # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启解析服务
-    if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] && _resolved_probe_system; then
+    if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] \
+       && [[ ! -e "$RESOLVED_CONF_FILE" ]] && _resolved_probe_system; then
         log_info "systemd-resolved 已经在运行，resolv.conf 已指向 stub，解析正常。"
         log_info "无需重复启用；上游 DNS 固定为 Cloudflare + Google，由本模块写入的"
         log_info "$RESOLVED_OUR_DROPIN 决定。"
@@ -682,9 +686,25 @@ resolved_enable() {
         fi
     fi
 
+    ui_section "将删除的配置（全新部署）"
+    local found_conf=0 cf
+    if [[ -e "$RESOLVED_CONF_FILE" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$RESOLVED_CONF_FILE"
+    fi
+    shopt -s nullglob
+    for cf in "$RESOLVED_DROPIN_DIR"/*; do
+        [[ -f "$cf" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$cf"
+    done
+    shopt -u nullglob
+    ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+
     ui_section "不会改动"
     printf '  %s不启用 DoT，只走明文 53 端口%s\n' "$C_DIM" "$C_RESET"
-    printf '  %s不修改 %s（systemd 的 conffile）%s\n' "$C_DIM" "$RESOLVED_CONF_FILE" "$C_RESET"
+    printf '  %s%s 会改成指向 stub 的符号链接（原内容已快照）%s\n' \
+        "$C_DIM" "${RESOLV_CONF:-/etc/resolv.conf}" "$C_RESET"
     if ((!nss_ok)); then
         printf '\n'
         log_warn "nsswitch.conf 的 hosts 行没有 resolve，普通程序不会走 resolved。"
@@ -737,8 +757,16 @@ resolved_enable() {
         log_ok "已安装 systemd-resolved"
     fi
 
-    # ---- 2. 写 drop-in ----
-    ui_section "写入配置"
+    # ---- 2. 清空原有配置，再写我们那一份 ----
+    # 全新部署语义：主配置与 drop-in 目录下的所有文件都删掉，只留
+    # $RESOLVED_OUR_DROPIN。保留主配置的话，它的 DNS= 会被 drop-in
+    # 覆盖（同名键后者胜），但其它键会继续生效，等于配置来自两处，
+    # 排查时很难判断到底以谁为准。
+    ui_section "清空并写入配置"
+    rm -f "$RESOLVED_CONF_FILE" 2>/dev/null || true
+    files_clear_dir "$RESOLVED_DROPIN_DIR"
+    log_ok "已清空 $RESOLVED_CONF_FILE 与 $RESOLVED_DROPIN_DIR"
+
     local dns
     dns="$(_resolved_upstream_dns | tr '\n' ' ')"
     dns="${dns% }"

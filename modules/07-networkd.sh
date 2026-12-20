@@ -316,18 +316,6 @@ _netd_purge_guard() {
     return 0
 }
 
-# 冲突配置文件（/etc/systemd/network 下不是我们写的那些）。
-# 它们会在 networkd 启动时生效，可能与新生成的配置抢同一条链路。
-_netd_conflict_confs() {
-    local f
-    shopt -s nullglob
-    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
-        [[ "$f" == "$NETD_NETWORK_DIR"/99-vansour-* ]] && continue
-        printf '%s\n' "$f"
-    done
-    shopt -u nullglob
-}
-
 # ============================================================
 # 现场快照 / 回滚
 #
@@ -616,27 +604,14 @@ _netd_plan() {
     NETD_PLAN_DEVS=()
     NETD_PLAN_MODES=()
     NETD_PLAN_FILES=()
-    NETD_PLAN_MANAGED=()     # 已由 networkd 管理、无需重写的链路
 
     local dev
     while IFS= read -r dev; do
         [[ -n "$dev" ]] || continue
         NETD_PLAN_DEVS+=("$dev")
-        if [[ -n "$(_netd_managed_file "$dev")" ]]; then
-            NETD_PLAN_MANAGED+=("$dev")
-        fi
         NETD_PLAN_MODES+=("$(_netd_dhcp_mode "$dev")")
         NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/50-vansour-$dev.network")
     done < <(_netd_phys_links)
-    return 0
-}
-
-# 已由 networkd 管理的链路，其地址配置本来就在生效，重写风险大于收益。
-_netd_needs_file() {
-    local dev="$1" i
-    for i in "${!NETD_PLAN_MANAGED[@]}"; do
-        [[ "${NETD_PLAN_MANAGED[i]}" == "$dev" ]] && return 1
-    done
     return 0
 }
 
@@ -726,18 +701,23 @@ netd_enable() {
 
     # ---- 预览 ----
     module_begin "启用 systemd-networkd · 确认"
+    ui_section "将删除的配置（全新部署）"
+    local f found_victim=0
+    shopt -s nullglob
+    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
+        found_victim=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_victim)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+
     ui_section "将生成的配置"
     local i dev mode
     for i in "${!NETD_PLAN_DEVS[@]}"; do
         dev="${NETD_PLAN_DEVS[i]}"
         mode="${NETD_PLAN_MODES[i]}"
-        if _netd_needs_file "$dev"; then
-            printf '  %s+%s %s（%s）\n' "$C_GREEN" "$C_RESET" "${NETD_PLAN_FILES[i]}" \
-                "$([[ "$mode" == dhcp ]] && echo DHCP || echo 静态，复刻当前地址)"
-        else
-            printf '  %s=%s %s 已由 networkd 管理，保持原文件不动\n' \
-                "$C_DIM" "$C_RESET" "$dev"
-        fi
+        printf '  %s+%s %s（%s）\n' "$C_GREEN" "$C_RESET" "${NETD_PLAN_FILES[i]}" \
+            "$([[ "$mode" == dhcp ]] && echo DHCP || echo 静态，复刻当前地址)"
     done
 
     ui_section "将停止并卸载的冲突服务"
@@ -787,12 +767,28 @@ netd_enable() {
         return 1
     }
 
-    # ---- 1. 生成配置 ----
-    ui_section "生成配置"
+    # ---- 1. 清空原有配置，按当前状态重新生成 ----
+    # 全新部署语义：目录里的 .network / .netdev 全部删掉再写。
+    # 保留别人的配置文件是没有意义的 —— 它们与新生成的抢同一条链路，
+    # 谁生效取决于文件名排序，而排序不是用户能一眼看出来的东西。
+    ui_section "清空并生成配置"
+    local f
+    shopt -s nullglob
+    for f in "$NETD_NETWORK_DIR"/*.network "$NETD_NETWORK_DIR"/*.netdev; do
+        if rm -f "$f"; then
+            log_ok "已删除 $f"
+        else
+            log_err "删除 $f 失败，正在回滚..."
+            _netd_rollback
+            module_end
+            return 1
+        fi
+    done
+    shopt -u nullglob
+
     local file
     for i in "${!NETD_PLAN_DEVS[@]}"; do
         dev="${NETD_PLAN_DEVS[i]}"
-        _netd_needs_file "$dev" || continue
         file="${NETD_PLAN_FILES[i]}"
         mkdir -p "$NETD_NETWORK_DIR"
         if ! _netd_write_file "$dev" "${NETD_PLAN_MODES[i]}" "$file"; then

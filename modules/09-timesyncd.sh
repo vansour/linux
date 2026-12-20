@@ -18,9 +18,9 @@
 # 不因为它慢就回滚。
 # ============================================================
 
+TSYNC_MAIN_CONF="${TSYNC_MAIN_CONF:-/etc/systemd/timesyncd.conf}"
 TSYNC_DROPIN_DIR="${TSYNC_DROPIN_DIR:-/etc/systemd/timesyncd.conf.d}"
 TSYNC_OUR_DROPIN="${TSYNC_OUR_DROPIN:-$TSYNC_DROPIN_DIR/99-vansour.conf}"
-TSYNC_LEGACY_DROPIN="${TSYNC_LEGACY_DROPIN:-$TSYNC_DROPIN_DIR/99-linux-toolkit.conf}"
 TSYNC_STATE_DIR="${TSYNC_STATE_DIR:-/run/vansour-timesyncd}"
 TSYNC_WATCHDOG_UNIT="${TSYNC_WATCHDOG_UNIT:-vansour-timesyncd-rollback}"
 TSYNC_WATCHDOG_DELAY="${TSYNC_WATCHDOG_DELAY:-120}"
@@ -184,19 +184,20 @@ _tsync_snapshot() {
     rm -rf "$dir"
     mkdir -p "$dir" || return 1
 
-    # 本工具的 drop-in，以及旧模块可能留下的那份
-    if [[ -e "$TSYNC_OUR_DROPIN" ]]; then
-        cp -a "$TSYNC_OUR_DROPIN" "$dir/our_dropin" 2>/dev/null || return 1
-        printf '1\n' >"$dir/our_existed"
-    else
-        printf '0\n' >"$dir/our_existed"
-    fi
-    if [[ -e "$TSYNC_LEGACY_DROPIN" ]]; then
-        cp -a "$TSYNC_LEGACY_DROPIN" "$dir/legacy_dropin" 2>/dev/null || return 1
-        printf '1\n' >"$dir/legacy_existed"
-    else
-        printf '0\n' >"$dir/legacy_existed"
-    fi
+    # 主配置与 drop-in 目录下的全部文件。启用时两者都会被删掉换成本
+    # 工具的一份，所以回滚必须把这些原样放回 —— 包括别的工具写的 drop-in。
+    # 主配置与我们自己的目标文件必须无条件列入（即使还不存在）——
+    # 回滚要负责把它们删掉，只记「当时存在的文件」会漏掉我们新建的那份。
+    local -a victims=("$TSYNC_MAIN_CONF" "$TSYNC_OUR_DROPIN")
+    local f
+    shopt -s nullglob
+    for f in "$TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        [[ "$f" == "$TSYNC_OUR_DROPIN" ]] && continue
+        victims+=("$f")
+    done
+    shopt -u nullglob
+    files_snapshot "$dir/conf" "${victims[@]}" || return 1
 
     # 服务与 NTP 开关的原始状态
     state="$(systemctl is-enabled systemd-timesyncd 2>/dev/null || true)"
@@ -261,20 +262,8 @@ _tsync_rollback() {
 
     log_info "正在回滚到迁移前的状态..."
 
-    # 1) drop-in 还原
-    if [[ -e "$dir/our_existed" ]] && [[ "$(cat "$dir/our_existed")" == "1" ]]; then
-        mkdir -p "$TSYNC_DROPIN_DIR" 2>/dev/null
-        cp -a "$dir/our_dropin" "$TSYNC_OUR_DROPIN" 2>/dev/null || true
-    else
-        rm -f "$TSYNC_OUR_DROPIN"
-    fi
-    if [[ -e "$dir/legacy_existed" ]] && [[ "$(cat "$dir/legacy_existed")" == "1" ]]; then
-        mkdir -p "$TSYNC_DROPIN_DIR" 2>/dev/null
-        cp -a "$dir/legacy_dropin" "$TSYNC_LEGACY_DROPIN" 2>/dev/null || true
-    else
-        rm -f "$TSYNC_LEGACY_DROPIN"
-    fi
-    rmdir "$TSYNC_DROPIN_DIR" 2>/dev/null || true
+    # 1) 主配置与 drop-in 全部还原（原本没有的会被删掉）
+    files_restore "$dir/conf"
 
     # 2) 重装软件包
     while IFS= read -r spec; do
@@ -348,12 +337,12 @@ _tsync_watchdog_arm() {
         printf '#!/usr/bin/env bash\nset -uo pipefail\n'
         declare -f have_cmd log_info log_warn log_ok log_err log_debug \
                     _tsync_active _tsync_rollback _tsync_td_get \
-                    _ts _log_write _log_rotate
+                    files_restore _ts _log_write _log_rotate
         # 脚本带 set -u：每个被引用的变量都必须有确定的值，少一个就当场退出。
         printf 'TSYNC_STATE_DIR=%q\n' "$TSYNC_STATE_DIR"
+        printf 'TSYNC_MAIN_CONF=%q\n' "$TSYNC_MAIN_CONF"
         printf 'TSYNC_DROPIN_DIR=%q\n' "$TSYNC_DROPIN_DIR"
         printf 'TSYNC_OUR_DROPIN=%q\n' "$TSYNC_OUR_DROPIN"
-        printf 'TSYNC_LEGACY_DROPIN=%q\n' "$TSYNC_LEGACY_DROPIN"
         printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
         printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
             "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
@@ -506,12 +495,20 @@ timesyncd_status() {
     fi
     ((found)) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
 
-    ui_section "旧模块配置"
-    if [[ -e "$TSYNC_LEGACY_DROPIN" ]]; then
-        printf '  %s%s（启用时会移除，回滚则恢复）%s\n' "$C_YELLOW" "$TSYNC_LEGACY_DROPIN" "$C_RESET"
-    else
-        printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+    ui_section "启用时将被清空的配置"
+    local found_conf=0 f
+    if [[ -e "$TSYNC_MAIN_CONF" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TSYNC_MAIN_CONF"
     fi
+    shopt -s nullglob
+    for f in "$TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_conf)) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
 
     module_end
 }
@@ -534,6 +531,7 @@ timesyncd_enable() {
 
     # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启校时服务
     if _tsync_active && _tsync_ntp_enabled && [[ -e "$TSYNC_OUR_DROPIN" ]] \
+       && [[ ! -e "$TSYNC_MAIN_CONF" ]] \
        && [[ "$(_tsync_ours)" == "${TSYNC_SERVERS[*]}" ]]; then
         log_info "systemd-timesyncd 已在运行，NTP 已启用，服务器已固定为 ${TSYNC_SERVERS[*]}。"
         log_info "无需重复启用。"
@@ -579,10 +577,21 @@ timesyncd_enable() {
     done
     ui_kv "文件" "$TSYNC_OUR_DROPIN"
 
-    if [[ -e "$TSYNC_LEGACY_DROPIN" ]]; then
-        ui_section "将移除的旧配置"
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TSYNC_LEGACY_DROPIN"
+    ui_section "将删除的配置（全新部署）"
+    local found_conf=0 f
+    if [[ -e "$TSYNC_MAIN_CONF" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TSYNC_MAIN_CONF"
     fi
+    shopt -s nullglob
+    for f in "$TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s原有的服务器设置不会保留，全部换成下面这两台%s\n' "$C_DIM" "$C_RESET"
 
     if ((${#units[@]})) || ((${#pkgs[@]})); then
         ui_section "将停止并卸载的冲突服务"
@@ -650,8 +659,15 @@ timesyncd_enable() {
         log_ok "已安装 systemd-timesyncd"
     fi
 
-    # ---- 2. 写 drop-in ----
-    ui_section "写入配置"
+    # ---- 2. 清空原有配置，再写我们那一份 ----
+    # 全新部署语义：主配置与 drop-in 目录下的所有文件都删掉，只留
+    # $TSYNC_OUR_DROPIN。留着主配置是没有意义的 —— NTP= 是追加语义，
+    # 主配置里的地址会并进来被优先尝试，等于「写死了又没写死」。
+    ui_section "清空并写入配置"
+    rm -f "$TSYNC_MAIN_CONF" 2>/dev/null || true
+    files_clear_dir "$TSYNC_DROPIN_DIR"
+    log_ok "已清空 $TSYNC_MAIN_CONF 与 $TSYNC_DROPIN_DIR"
+
     if ! _tsync_write_dropin "${TSYNC_SERVERS[@]}"; then
         log_err "写入 $TSYNC_OUR_DROPIN 失败，正在回滚..."
         _tsync_watchdog_cleanup
@@ -660,16 +676,6 @@ timesyncd_enable() {
         return 1
     fi
     log_ok "已写入服务器: ${TSYNC_SERVERS[*]}"
-
-    # 旧模块的 drop-in 与新配置并存会让「到底以谁为准」变得难查，
-    # 这里按冲突配置移除（快照里已有备份，回滚会放回去）。
-    if [[ -e "$TSYNC_LEGACY_DROPIN" ]]; then
-        if rm -f "$TSYNC_LEGACY_DROPIN"; then
-            log_ok "已移除旧配置 $TSYNC_LEGACY_DROPIN"
-        else
-            log_warn "移除 $TSYNC_LEGACY_DROPIN 失败，请手动检查"
-        fi
-    fi
 
     # ---- 3. 启动服务 + 打开 NTP ----
     ui_section "启动服务"

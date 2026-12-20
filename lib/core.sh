@@ -143,6 +143,70 @@ install_keep_mode() {
     install -m "$mode" "$src" "$dest"
 }
 
+# ------------------------------------------------------------
+# 配置文件整份替换的三件套：快照 / 清空 / 还原
+#
+# 用于「全新部署」语义的模块：删掉主配置与所有同类文件，只写自己那份。
+# 快照落到 $1 指定的目录，逐项记录每个文件原本是否存在，还原时
+# 存在的按字节放回、原本没有的删掉 —— 不能一律 cp 回来，否则会凭空
+# 造出原本不存在的文件。
+#
+# files_snapshot <快照目录> <文件...>
+#   → 快照目录下 items 记录路径与存在标记，data/N 存原始内容
+# files_restore <快照目录>
+files_snapshot() {
+    local snap="$1"; shift
+    rm -rf "$snap"
+    mkdir -p "$snap/data" || return 1
+    : >"$snap/items"
+
+    local f n=0
+    for f in "$@"; do
+        n=$((n + 1))
+        if [[ -e "$f" || -L "$f" ]]; then
+            cp -a "$f" "$snap/data/$n" 2>/dev/null || return 1
+            printf '%s\t1\n' "$f" >>"$snap/items"
+        else
+            printf '%s\t0\n' "$f" >>"$snap/items"
+        fi
+    done
+    return 0
+}
+
+files_restore() {
+    local snap="$1"
+    [[ -d "$snap" ]] || return 0
+
+    local f existed n=0
+    while IFS=$'\t' read -r f existed; do
+        [[ -n "$f" ]] || continue
+        n=$((n + 1))
+        if [[ "$existed" == "1" ]]; then
+            mkdir -p "$(dirname "$f")" 2>/dev/null
+            rm -f "$f"
+            cp -a "$snap/data/$n" "$f" 2>/dev/null || true
+        else
+            rm -f "$f"
+        fi
+    done <"$snap/items"
+    return 0
+}
+
+# 清掉一个配置目录下的全部内容（保留目录本身 —— 它的属主与权限
+# 可能被管理员改过）。$2 指定要保留的文件名（本模块自己那份）。
+files_clear_dir() {
+    local dir="$1" keep="${2:-}" f
+    [[ -d "$dir" ]] || return 0
+
+    shopt -s nullglob
+    for f in "$dir"/*; do
+        [[ -n "$keep" && "$f" == "$keep" ]] && continue
+        rm -f "$f" 2>/dev/null || true
+    done
+    shopt -u nullglob
+    return 0
+}
+
 # 执行命令并记录到日志（失败返回非 0，由调用方决定如何处理）
 run_cmd() {
     log_debug "执行: $*"

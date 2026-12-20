@@ -689,21 +689,6 @@ SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.conf}"
 SYSCTL_D="${SYSCTL_D:-/etc/sysctl.d}"
 NET_CONF="${NET_CONF:-$SYSCTL_D/99-vansour.conf}"
 
-# 本脚本管理的参数。/etc/sysctl.conf 不能整个删（可能还存着与本功能
-# 无关的设置），只能把它里面命中这些参数的行注释掉。
-NET_MANAGED_PARAMS=(
-    net.ipv4.tcp_congestion_control net.core.default_qdisc
-    net.core.rmem_max net.core.wmem_max
-    net.ipv4.tcp_rmem net.ipv4.tcp_wmem
-    net.core.somaxconn net.core.netdev_max_backlog
-    net.ipv4.tcp_max_syn_backlog net.ipv4.ip_local_port_range
-    net.ipv4.tcp_notsent_lowat net.ipv4.tcp_slow_start_after_idle
-    net.ipv4.tcp_max_tw_buckets net.ipv4.tcp_tw_reuse
-    net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing
-    net.ipv4.tcp_syncookies net.ipv4.tcp_fin_timeout
-    fs.file-max
-)
-
 _bbr_in_list() {
     local needle="$1"; shift
     local p
@@ -722,25 +707,6 @@ _net_list_conflicts() {
         printf '%s\n' "$f"
     done
     shopt -u nullglob
-}
-
-# /etc/sysctl.conf 里命中受管参数的行号。
-# 该文件在 sysctl --system 的加载顺序里排在最后，优先级高于 sysctl.d/，
-# 不处理会直接盖掉新配置。Debian 13 起这个文件通常不存在，那就无事可做。
-_net_list_sysctl_conf_lines() {
-    local line key stripped n=0
-    [[ -r "$SYSCTL_CONF" ]] || return 0
-    while IFS= read -r line; do
-        n=$(( n + 1 ))
-        stripped="${line%%#*}"
-        stripped="$(printf '%s' "$stripped" | tr -d '[:space:]')"
-        [[ -z "$stripped" ]] && continue
-        key="${stripped%%=*}"
-        [[ "$key" == "$stripped" ]] && continue
-        if _bbr_in_list "$key" "${NET_MANAGED_PARAMS[@]}"; then
-            printf '%s\n' "$n"
-        fi
-    done <"$SYSCTL_CONF"
 }
 
 # ------------------------------------------------------------
@@ -878,9 +844,12 @@ _net_rollback() {
     done
     shopt -u nullglob
 
-    # 还原 /etc/sysctl.conf
-    [[ -e "$NET_SNAP_DIR/_sysctl_conf" ]] \
-        && cp -a "$NET_SNAP_DIR/_sysctl_conf" "$SYSCTL_CONF" 2>/dev/null
+    # 还原 /etc/sysctl.conf（原本没有就得删掉，不能留个我们没建的文件）
+    if [[ -e "$NET_SNAP_DIR/_sysctl_conf" ]]; then
+        cp -a "$NET_SNAP_DIR/_sysctl_conf" "$SYSCTL_CONF" 2>/dev/null
+    else
+        rm -f "$SYSCTL_CONF"
+    fi
 
     # 还原我们自己的管理文件（本来没有就删掉）
     if [[ -e "$NET_SNAP_DIR/_ours" ]]; then
@@ -1011,11 +980,6 @@ net_deploy() {
         [[ -n "$f" ]] && victims+=("$f")
     done < <(_net_list_conflicts)
 
-    local conf_lines=()
-    while IFS= read -r n; do
-        [[ -n "$n" ]] && conf_lines+=("$n")
-    done < <(_net_list_sysctl_conf_lines)
-
     # ---- 预览 ----
     module_begin "确认变更"
     ui_section "计算依据"
@@ -1035,13 +999,11 @@ net_deploy() {
 
     printf '  %s不带 .conf 的文件（如 README.sysctl）不属于配置文件，不在删除范围。%s\n' "$C_DIM" "$C_RESET"
 
-    if (( ${#conf_lines[@]} > 0 )); then
-        ui_section "$SYSCTL_CONF 中将被注释的行"
-        for n in "${conf_lines[@]}"; do
-            printf '  %s#%s %s\n' "$C_YELLOW" "$n" "$(sed -n "${n}p" "$SYSCTL_CONF")"
-        done
-        printf '  %s该文件在加载顺序上排在 sysctl.d/ 之后，不处理会盖掉新配置。%s\n' "$C_DIM" "$C_RESET"
-        printf '  %s不能整个删除：里面可能还有与本功能无关的设置。%s\n' "$C_DIM" "$C_RESET"
+    if [[ -e "$SYSCTL_CONF" ]]; then
+        ui_section "将要删除"
+        printf '  %s-%s %s（在加载顺序上排在 sysctl.d/ 之后，会盖掉新配置）\n' \
+            "$C_RED" "$C_RESET" "$SYSCTL_CONF"
+        printf '  %s其中与本功能无关的设置也会一并丢弃。%s\n' "$C_DIM" "$C_RESET"
     fi
 
     ui_section "将要写入 $NET_CONF"
@@ -1065,19 +1027,12 @@ net_deploy() {
         if rm -f "$f"; then log_ok "已删除 $f"; else log_err "删除失败: $f"; fi
     done
 
-    if (( ${#conf_lines[@]} > 0 )); then
-        local tmp
-        tmp="$(mktemp)"
-        if awk -v lines="${conf_lines[*]}" '
-            BEGIN { n = split(lines, a, " "); for (i=1;i<=n;i++) skip[a[i]] = 1 }
-            skip[NR] { printf "# [linux-toolkit] 被网络配置覆盖: %s\n", $0; next }
-            { print }
-        ' "$SYSCTL_CONF" >"$tmp" && install_keep_mode "$tmp" "$SYSCTL_CONF"; then
-            log_ok "已注释 $SYSCTL_CONF 中 ${#conf_lines[@]} 行冲突设置"
+    if [[ -e "$SYSCTL_CONF" ]]; then
+        if rm -f "$SYSCTL_CONF"; then
+            log_ok "已删除 $SYSCTL_CONF"
         else
-            log_warn "注释 $SYSCTL_CONF 失败，其中的冲突设置可能盖住新配置。"
+            log_err "删除 $SYSCTL_CONF 失败，其中的设置可能盖住新配置。"
         fi
-        rm -f "$tmp"
     fi
 
     mkdir -p "$(dirname "$NET_CONF")"
