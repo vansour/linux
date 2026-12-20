@@ -3794,9 +3794,13 @@ register_module "swap" "Swap 管理" "menu_swap" "添加 / 删除 / swappiness"
 # id: time
 #
 # 两件事：把系统时区设对（改的是「怎么看时间」），把系统时钟校准
-# （改的是「时间本身」）。两者失败模式完全不同，所以流程也分开：
-# 时区走「验证 → 预览 → 快照 → 原子替换 → 验证 → 失败回滚」，
-# NTP 只动开关不碰时钟，「立即校时」单独确认。
+# （改的是「时间本身」）。
+#
+# 时区：验证 → 预览 → 快照 → 原子替换 → 验证 → 失败回滚。
+# NTP：只支持 systemd-timesyncd，上游固定为 Cloudflare + Google 的域名。
+#      chrony / ntpd / ntpsec / openntpd / ntpdate 视为冲突服务，
+#      启用时停止并卸载；配置按全新部署语义处理（删主配置与全部 drop-in
+#      后重新写入），全程挂看门狗，超时未确认自动回滚。
 #
 # 只动 /etc/localtime 与 /etc/timezone 两个文件；硬件时钟与 /etc/adjtime
 # 一律不碰（唯一例外是下面 _time_rtc_is_local 命中时，会先把后果讲清楚）。
@@ -4188,770 +4192,6 @@ _time_tz_verify() {
 }
 
 # ============================================================
-# NTP 探测
-# ============================================================
-
-# 单元文件在不在盘上（判断「装没装」，不看是否在跑）。
-# 不能用 have_cmd：systemd-timesyncd 的二进制在 /usr/lib/systemd/ 下，
-# 不在 PATH 里。也正因为先查单元文件，Arch 上 timesyncd 随 systemd 包
-# 自带的情况自然被识别为「已安装」，不会去装一个不存在的包。
-_time_unit_installed() {
-    local u="$1" d
-    for d in /etc/systemd/system /run/systemd/system \
-             /usr/lib/systemd/system /lib/systemd/system; do
-        [[ -f "$d/$u.service" ]] && return 0
-    done
-    return 1
-}
-
-_time_ntp_unit() {
-    local u
-    for u in systemd-timesyncd chronyd ntpd; do
-        _time_unit_installed "$u" && { printf '%s' "$u"; return 0; }
-    done
-    return 1
-}
-
-_time_ntp_active() {
-    have_cmd systemctl || return 1
-    systemctl is-active --quiet "$1.service" 2>/dev/null
-}
-
-# 向 timesyncd 问「当前在跟哪个服务器同步」，拿不到就输出空串。
-#
-# 不能直接调 timedatectl：timesync1 在 D-Bus 上配了自动激活，服务处于
-# 「已启用但没在跑」时，这个查询会把守护进程拉起来、并一直阻塞到它启动
-# 完成才返回 —— 一个只读的状态行会卡住界面，还顺手把用户手动停掉的服务
-# 又打开了。实测（ExecStartPre 塞 sleep 20 复现）卡满 20 秒。
-# 所以先确认服务在跑；没在跑就问不出有意义的值，本来也没有可显示的。
-#
-# timeout 是第二道闸：服务在跑但响应异常慢时，不让界面跟着一起等。
-_time_td_timesync_srv() {
-    local srv=''
-    _time_have_systemd || return 0
-    _time_ntp_active systemd-timesyncd || return 0
-    have_cmd timeout || return 0
-
-    srv="$(timeout 3 timedatectl show-timesync --property=ServerName --value 2>/dev/null)" \
-        || return 0
-    printf '%s' "$srv"
-    return 0
-}
-
-# 需要装的包名；已经有校时服务了就输出空串
-_time_ntp_pkg() {
-    _time_ntp_unit >/dev/null && return 0
-    case "$DISTRO_FAMILY" in
-        debian) printf 'systemd-timesyncd' ;;   # 单包，且直接被 timedatectl 接管
-        rhel)   printf 'systemd-timesyncd' ;;   # RHEL9+/Fedora 有，老版本装不上会退 chrony
-        *)      printf 'chrony' ;;
-    esac
-    return 0
-}
-
-# 等首次同步，最多 TIME_SYNC_WAIT 秒。
-# 用循环计数而不是 date +%s 算截止时间 —— 这个功能的全部意义就是时钟
-# 可能被步进，拿一个正在被改的时钟去算超时是不靠谱的。
-_time_ntp_wait_sync() {
-    local i
-    (( TIME_SYNC_WAIT > 0 )) || return 1
-    for (( i=0; i<TIME_SYNC_WAIT; i++ )); do
-        [[ "$(_time_td_get NTPSynchronized)" == "yes" ]] && { printf '\n'; return 0; }
-        printf '.'
-        sleep 1
-    done
-    printf '\n'
-    return 1
-}
-
-# ============================================================
-# NTP 服务器配置
-#
-# 两套写法，各自贴合对应守护进程的惯例：
-#   systemd-timesyncd  /etc/systemd/timesyncd.conf.d/ 下放一个 drop-in
-#   chrony / ntpd      在主配置里追加一个带标记的块
-#
-# timesyncd 用 drop-in 而不是改主配置：那个文件自己的注释就推荐这么做，
-# 而且它属于 systemd 包的 conffile —— 改它 apt 升级时 dpkg 会弹提示
-# （保留本地版还是换成发行版版），选错就把设好的服务器丢了。
-#
-# 列表型设置（NTP= / FallbackNTP=）在 systemd 里是「追加」语义，不是覆盖：
-# drop-in 里光写 NTP=新地址，主配置原有的 NTP=旧地址会并进来，实测生效值
-# 是「旧 新」，timesyncd 先试旧地址、白等一轮超时。所以 drop-in 里先写一行
-# 空的 NTP= 把列表清掉（man timesyncd.conf: 空值会 reset 且此前赋值全部
-# 失效），再写我们要的 —— 这样主配置一个字都不用动。
-#
-# chrony / ntpd 会在多个源之间自动挑可达的，保留原有的 pool / server 行
-# 不会冲突，也省得去猜哪一行能动。
-#
-# 撤销：timesyncd 删掉那个 drop-in 文件，chrony / ntpd 摘掉标记块。
-# 另外主配置里可能有旧版本留下的标记块（本工具曾短暂写过主配置，
-# 未发布），撤销时一并摘掉，否则它会在「恢复默认」之后继续生效。
-# ============================================================
-
-TIME_TIMESYNCD_DROPIN="${TIME_TIMESYNCD_DROPIN:-/etc/systemd/timesyncd.conf.d/99-linux-toolkit.conf}"
-TIME_TIMESYNCD_CONF="${TIME_TIMESYNCD_CONF:-/etc/systemd/timesyncd.conf}"
-TIME_CHRONY_CONF_DEB="${TIME_CHRONY_CONF_DEB:-/etc/chrony/chrony.conf}"
-TIME_CHRONY_CONF_ALT="${TIME_CHRONY_CONF_ALT:-/etc/chrony.conf}"
-TIME_NTPD_CONF="${TIME_NTPD_CONF:-/etc/ntp.conf}"
-
-TIME_BLOCK_BEGIN='# >>> linux-toolkit ntp servers >>>'
-TIME_BLOCK_END='# <<< linux-toolkit ntp servers <<<'
-
-# 备选服务器。国内可达性优先，国际的放后面。
-NTP_SERVER_LIST=(
-    "ntp.tencent.com"
-    "ntp.aliyun.com"
-    "time.cloudflare.com"
-    "time.google.com"
-    "time.windows.com"
-    "time.apple.com"
-)
-NTP_SERVER_NOTE=(
-    "腾讯云"
-    "阿里云"
-    "Cloudflare"
-    "Google"
-    "Windows"
-    "Apple"
-)
-
-# 当前在用的校时实现。systemd 单元优先，其次按命令找 ——
-# Alpine 这类没有 systemd 单元，只有命令。
-_time_ntp_impl() {
-    local u=''
-    u="$(_time_ntp_unit || true)"
-    [[ -n "$u" ]] && { printf '%s' "$u"; return 0; }
-    if have_cmd chronyd; then printf 'chronyd'; return 0; fi
-    if have_cmd systemd-timesyncd; then printf 'systemd-timesyncd'; return 0; fi
-    if have_cmd ntpd; then printf 'ntpd'; return 0; fi
-    return 1
-}
-
-# 该实现要写的配置文件
-_time_ntp_conf() {
-    case "$1" in
-        systemd-timesyncd) printf '%s' "$TIME_TIMESYNCD_DROPIN" ;;
-        chronyd)
-            if [[ -e "$TIME_CHRONY_CONF_DEB" ]]; then
-                printf '%s' "$TIME_CHRONY_CONF_DEB"
-            else
-                printf '%s' "$TIME_CHRONY_CONF_ALT"
-            fi
-            ;;
-        ntpd) printf '%s' "$TIME_NTPD_CONF" ;;
-        *)    return 1 ;;
-    esac
-}
-
-# 主配置里是否还留着旧版写的标记块。
-# 本工具曾短暂写过主配置（未发布），那种残留会被 drop-in 盖住 ——
-# 功能上无害，但「恢复默认」之后它还会继续生效，必须能识别出来清掉。
-_time_ntp_stale_block() {
-    [[ "$1" == "systemd-timesyncd" ]] || return 1
-    [[ -r "$TIME_TIMESYNCD_CONF" ]] || return 1
-    grep -qF -- "$TIME_BLOCK_BEGIN" "$TIME_TIMESYNCD_CONF" 2>/dev/null
-}
-
-# 本工具配置的服务器（每行一个）。注意是「我们写的」，不是「系统在用的」——
-# 后者以 timedatectl 报的为准，两回事。
-_time_ntp_servers_current() {
-    local conf=''
-    case "$1" in
-        systemd-timesyncd)
-            # 只有 drop-in 里的才算我们配的：主配置里的 NTP= 是管理员自己写的，
-            # 拿它当「本工具的配置」会张冠李戴
-            [[ -r "$TIME_TIMESYNCD_DROPIN" ]] || return 0
-            grep -E '^[[:space:]]*NTP=' "$TIME_TIMESYNCD_DROPIN" 2>/dev/null \
-                | tail -n1 | cut -d= -f2-
-            ;;
-        chronyd)
-            conf="$(_time_ntp_conf chronyd)"
-            [[ -r "$conf" ]] || return 0
-            awk '$1 == "server" || $1 == "pool" { print $2 }' "$conf"
-            ;;
-        ntpd)
-            [[ -r "$TIME_NTPD_CONF" ]] || return 0
-            awk '$1 == "server" { print $2 }' "$TIME_NTPD_CONF"
-            ;;
-    esac
-}
-
-# 主配置里有没有生效中的 NTP=（非注释、非空）。
-# 我们的 drop-in 一旦存在，就会用空 NTP= 把它整条压掉 —— 那是静默覆盖，
-# 状态页必须说出来，否则管理员的配置失效能查半天。
-_time_ntp_main_has_ntp() {
-    [[ "$1" == "systemd-timesyncd" ]] || return 1
-    [[ -r "$TIME_TIMESYNCD_CONF" ]] || return 1
-    awk -F= '/^[[:space:]]*NTP=[[:space:]]*[^[:space:]]/ { f = 1 } END { exit !f }' \
-        "$TIME_TIMESYNCD_CONF" 2>/dev/null
-}
-
-# 探测服务器是否真的应答：ok / nodns / noresp / unprobe
-#
-# 只查 DNS 不够 —— 名字能解析不代表 UDP 123 通得过，等配置写完才发现
-# 连不上等于白改。这里真发一个 NTP 客户端请求过去看应答。
-#
-# 关键：48 字节必须一次 write 出去。UDP 面向报文，用
-# `{ printf '\x1b'; head -c 47 /dev/zero; } >&3` 这种写法会分成两次
-# write，变成 1 字节 + 47 字节两个无效包，服务器看都不看，于是所有
-# 服务器都「无应答」—— 这个坑实测踩过。
-_time_probe_ntp() {
-    local host="$1" resp
-
-    have_cmd timeout || { printf 'unprobe'; return 0; }
-
-    if have_cmd getent && ! getent hosts "$host" >/dev/null 2>&1; then
-        printf 'nodns'
-        return 0
-    fi
-
-    exec 3<>"/dev/udp/$host/123" 2>/dev/null || { printf 'nodns'; return 0; }
-    printf '\x1b\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0' >&3 2>/dev/null
-    resp="$(timeout 4 dd bs=48 count=1 <&3 2>/dev/null | od -An -tx1 | head -1)"
-    exec 3<&- 2>/dev/null
-
-    [[ -n "$resp" ]] && printf 'ok' || printf 'noresp'
-}
-
-# 把服务器写进配置。
-#
-# timesyncd 写 drop-in：整个文件都是我们的，直接覆盖，不需要标记块。
-# 里面的空 NTP= 是必需的（见本节开头的说明），少了它主配置的地址会并进来。
-#
-# chrony / ntpd 在主配置末尾追加带标记的块，用户原有的行一律不动，
-# 重复执行不会累积（先把旧块摘掉再写新的）。
-_time_ntp_servers_write() {
-    local impl="$1" servers="$2" conf='' tmp='' s=''
-
-    conf="$(_time_ntp_conf "$impl")" || return 1
-
-    # ---- timesyncd：全新部署，删掉主配置与全部 drop-in 再写一份 ----
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        if [[ -r "$TIME_TIMESYNCD_CONF" ]]; then
-            if rm -f "$TIME_TIMESYNCD_CONF"; then
-                log_ok "已删除 $TIME_TIMESYNCD_CONF"
-            else
-                log_err "删除 $TIME_TIMESYNCD_CONF 失败"
-                return 1
-            fi
-        fi
-        files_clear_dir "$(dirname "$conf")" "$conf"
-
-        mkdir -p "$(dirname "$conf")" || return 1
-        tmp="$(mktemp)" || return 1
-        {
-            printf '# 由 Linux 一键配置脚本生成，请勿手工编辑\n'
-            printf '# 生成方式: 「时间与时区 → 设置 NTP 服务器」\n'
-            printf '[Time]\n'
-            printf 'NTP=\n'                    # 清空列表，挡住主配置里原有的 NTP=
-            printf 'NTP=%s\n' "$servers"
-            printf 'FallbackNTP=\n'           # 留空，避免退回编译进二进制的 pool
-        } >"$tmp" || { rm -f "$tmp"; return 1; }
-
-        install -m 0644 "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
-        rm -f "$tmp"
-        return 0
-    fi
-
-    # ---- chrony / ntpd：主配置里维护标记块 ----
-    tmp="$(mktemp)" || return 1
-
-    # 先摘掉上次写的块，再追加新的
-    if [[ -r "$conf" ]]; then
-        awk -v b="$TIME_BLOCK_BEGIN" -v e="$TIME_BLOCK_END" '
-            $0 == b { skip = 1; next }
-            $0 == e { skip = 0; next }
-            !skip
-        ' "$conf" >"$tmp" || { rm -f "$tmp"; return 1; }
-    fi
-
-    # 原文件末尾没有换行时先补一个，否则标记会粘在最后一行后面，
-    # 之后按整行比对标记就再也摘不掉了
-    if [[ -s "$tmp" && -n "$(tail -c 1 "$tmp" 2>/dev/null)" ]]; then
-        printf '\n' >>"$tmp" || { rm -f "$tmp"; return 1; }
-    fi
-
-    {
-        printf '%s\n' "$TIME_BLOCK_BEGIN"
-        for s in $servers; do printf 'server %s iburst\n' "$s"; done
-        printf '%s\n' "$TIME_BLOCK_END"
-    } >>"$tmp" || { rm -f "$tmp"; return 1; }
-
-    if [[ -e "$conf" ]]; then
-        install_keep_mode "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
-    else
-        install -m 0644 "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
-    fi
-    rm -f "$tmp"
-    return 0
-}
-
-# 撤掉本工具写的那一份，回到发行版默认。
-#   timesyncd      删掉 drop-in 文件（它整个都是我们的）
-#   chrony / ntpd  从主配置里摘掉标记块
-_time_ntp_servers_clear() {
-    local impl="$1" conf='' tmp=''
-
-    conf="$(_time_ntp_conf "$impl")" || return 1
-
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        rm -f "$conf" || return 1
-        # 目录是 mkdir -p 建的（也可能本来就为别的 drop-in 存在），空了就收掉
-        rmdir "$(dirname "$conf")" 2>/dev/null || true
-        return 0
-    fi
-
-    [[ -r "$conf" ]] || return 0
-    grep -qF -- "$TIME_BLOCK_BEGIN" "$conf" || return 0   # 没有我们的块，什么都不用做
-
-    tmp="$(mktemp)" || return 1
-    awk -v b="$TIME_BLOCK_BEGIN" -v e="$TIME_BLOCK_END" '
-        $0 == b { skip = 1; next }
-        $0 == e { skip = 0; next }
-        !skip
-    ' "$conf" >"$tmp" || { rm -f "$tmp"; return 1; }
-
-    install_keep_mode "$tmp" "$conf" || { rm -f "$tmp"; return 1; }
-    rm -f "$tmp"
-    return 0
-}
-
-# 摘掉主配置里可能残留的旧版标记块（本工具曾短暂写过主配置，未发布）。
-# 无害但会误导：drop-in 在时它不起作用，「恢复默认」删掉 drop-in 之后
-# 它会重新生效，用户会以为恢复失败。所以撤销时要一并清掉。
-_time_ntp_stale_block_clear() {
-    local tmp='' mode=''
-
-    _time_ntp_stale_block systemd-timesyncd || return 0
-    tmp="$(mktemp)" || return 1
-    awk -v b="$TIME_BLOCK_BEGIN" -v e="$TIME_BLOCK_END" '
-        $0 == b { skip = 1; next }
-        $0 == e { skip = 0; next }
-        !skip
-    ' "$TIME_TIMESYNCD_CONF" >"$tmp" || { rm -f "$tmp"; return 1; }
-
-    install_keep_mode "$tmp" "$TIME_TIMESYNCD_CONF" || { rm -f "$tmp"; return 1; }
-    rm -f "$tmp"
-    return 0
-}
-
-_time_ntp_conf_snapshot() {
-    local impl="$1" conf
-    TIME_SRV_SNAP_DIR=''
-    TIME_SRV_CONF="$(_time_ntp_conf "$impl")" || return 1
-    conf="$TIME_SRV_CONF"
-
-    TIME_SRV_SNAP_DIR="$(mktemp -d 2>/dev/null)" || return 1
-
-    # timesyncd 走全新部署：主配置与整个 drop-in 目录都会被清空，
-    # 所以现场必须整份记下来，不能只记我们自己那一个文件。
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        # 目标文件无条件列入（即使还不存在）：回滚要把它删掉
-        local -a victims=("$TIME_TIMESYNCD_CONF" "$conf")
-        local f
-        shopt -s nullglob
-        for f in "$(dirname "$conf")"/*; do
-            [[ -f "$f" ]] || continue
-            [[ "$f" == "$conf" ]] && continue
-            victims+=("$f")
-        done
-        shopt -u nullglob
-        files_snapshot "$TIME_SRV_SNAP_DIR/conf" "${victims[@]}" || {
-            rm -rf "$TIME_SRV_SNAP_DIR"; TIME_SRV_SNAP_DIR=''; return 1
-        }
-        return 0
-    fi
-
-    # chrony / ntpd 只动标记块，主配置整份备份即可
-    if [[ -e "$conf" ]]; then
-        cp -a "$conf" "$TIME_SRV_SNAP_DIR/conf" 2>/dev/null || return 1
-    fi
-    return 0
-}
-
-_time_ntp_conf_snapshot_cleanup() {
-    [[ -n "${TIME_SRV_SNAP_DIR:-}" && -d "${TIME_SRV_SNAP_DIR:-}" ]] && rm -rf "$TIME_SRV_SNAP_DIR"
-    TIME_SRV_SNAP_DIR=''
-    return 0
-}
-
-_time_ntp_conf_rollback() {
-    [[ -n "${TIME_SRV_SNAP_DIR:-}" && -d "${TIME_SRV_SNAP_DIR:-}" ]] || return 0
-
-    if [[ -d "$TIME_SRV_SNAP_DIR/conf" ]]; then
-        # timesyncd 的整目录快照
-        files_restore "$TIME_SRV_SNAP_DIR/conf"
-    elif [[ -e "$TIME_SRV_SNAP_DIR/conf" ]]; then
-        # chrony / ntpd 的单文件快照
-        mkdir -p "$(dirname "$TIME_SRV_CONF")" 2>/dev/null
-        cp -a "$TIME_SRV_SNAP_DIR/conf" "$TIME_SRV_CONF" 2>/dev/null || true
-    else
-        rm -f "$TIME_SRV_CONF"
-    fi
-
-    _time_ntp_conf_snapshot_cleanup
-    return 0
-}
-
-# 写完后确认服务器真的进了生效配置。
-#
-# 先查我们自己的文件（drop-in / 标记块），再确认 systemd 确实读到了它。
-# 不能只查 systemd-analyze cat-config 的结果：那里面混着主配置和其它
-# drop-in 的内容，只要别处出现过同一个服务器名就能把检查喂饱，
-# 「文件没写成」也能蒙混过关。
-_time_ntp_servers_verify() {
-    local impl="$1" servers="$2" conf='' eff='' s=''
-
-    conf="$(_time_ntp_conf "$impl")"
-    [[ -r "$conf" ]] || { printf '%s 读不到' "$conf"; return 1; }
-    for s in $servers; do
-        grep -qF -- "$s" "$conf" || { printf '%s 里没有 %s' "$conf" "$s"; return 1; }
-    done
-
-    # timesyncd 再确认 systemd 认得这个 drop-in：cat-config 的合并结果里
-    # 应当出现它的路径（有 systemd-analyze 才查，没有就以上一步为准）。
-    #
-    # 只在路径是默认位置时查：systemd 只加载 /etc/systemd 下的文件，
-    # 把路径指到别处（测试场景）cat-config 自然看不到，那种情况查了只会
-    # 误报失败，反而把「文件确实写对了」这个已经验过的事实盖过去。
-    if [[ "$impl" == "systemd-timesyncd" ]] && have_cmd systemd-analyze \
-       && [[ "$conf" == /etc/systemd/timesyncd.conf.d/* ]]; then
-        eff="$(systemd-analyze cat-config systemd/timesyncd.conf 2>/dev/null)" || return 0
-        [[ -n "$eff" ]] || return 0
-        [[ "$eff" == *"$conf"* ]] || { printf 'systemd 没有加载 %s' "$conf"; return 1; }
-    fi
-    return 0
-}
-
-# 让新配置生效：重启校时服务，并等它真的连上其中一个服务器
-_time_ntp_reload() {
-    local impl="$1" servers="$2" srv='' i s=''
-
-    case "$impl" in
-        systemd-timesyncd)
-            _time_have_systemd || return 0
-            [[ "$(_time_td_get NTP)" == "yes" ]] || {
-                log_info "NTP 自动校时当前是关闭的，配置已写入，等开启后生效。"
-                return 0
-            }
-            systemctl restart systemd-timesyncd >/dev/null 2>&1 || {
-                log_warn "重启 systemd-timesyncd 失败，配置已写入但可能未生效。"
-                return 0
-            }
-            # 没指定服务器（恢复默认的场景）就只确认服务起来了 ——
-            # 不去等它连上谁，否则会白白等满超时再报一句吓人的假警报
-            if [[ -z "${servers// /}" ]]; then
-                log_ok "服务已重启，已回到发行版默认服务器。"
-                return 0
-            fi
-            for (( i=0; i<10; i++ )); do
-                srv="$(_time_td_timesync_srv)"
-                for s in $servers; do
-                    [[ "$srv" == *"$s"* ]] && { log_ok "已连上 $srv"; return 0; }
-                done
-                sleep 1
-            done
-            log_warn "服务已重启，但 10 秒内没看到它连上指定的服务器。"
-            log_info "可能是出站 UDP 123 不通，稍后可用「状态查看」再看。"
-            ;;
-        *)
-            # chrony / ntpd 走各自的 init
-            if have_cmd systemctl && _time_have_systemd; then
-                systemctl restart "$impl" >/dev/null 2>&1 && log_ok "已重启 $impl"
-            elif have_cmd rc-service; then
-                rc-service "$impl" restart >/dev/null 2>&1 && log_ok "已重启 $impl"
-            elif have_cmd service; then
-                service "$impl" restart >/dev/null 2>&1 && log_ok "已重启 $impl"
-            else
-                log_info "没找到可用的服务管理命令，请手动重启 $impl 让配置生效。"
-            fi
-            ;;
-    esac
-    return 0
-}
-
-# 恢复发行版默认
-_time_ntp_server_restore() {
-    local impl="$1" conf='' stale=0
-
-    conf="$(_time_ntp_conf "$impl")"
-    _time_ntp_stale_block "$impl" && stale=1
-
-    local has_ours=0
-    [[ -e "$conf" ]] && has_ours=1
-
-    # timesyncd 那一路没写过就是没写过：drop-in 不存在、主配置也没有残留
-    if (( ! has_ours )) && (( ! stale )); then
-        module_begin "恢复默认校时服务器"
-        log_info "本工具没有写过配置，无需删除。"
-        module_end
-        return 0
-    fi
-
-    module_begin "恢复默认校时服务器"
-    ui_section "将删除"
-    if (( has_ours )); then
-        if [[ "$impl" == "systemd-timesyncd" ]]; then
-            printf '  %s-%s %s（本工具的 drop-in）\n' "$C_RED" "$C_RESET" "$conf"
-        else
-            printf '  %s-%s %s 中本工具写的那一段（标记之间）\n' "$C_RED" "$C_RESET" "$conf"
-        fi
-    fi
-    if (( stale )); then
-        printf '  %s-%s %s 中本工具写的那一段（旧版本残留）\n' \
-            "$C_RED" "$C_RESET" "$TIME_TIMESYNCD_CONF"
-    fi
-
-    ui_section "不受影响"
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        printf '  %s主配置 %s 一字不动%s\n' "$C_DIM" "$TIME_TIMESYNCD_CONF" "$C_RESET"
-    else
-        printf '  %s标记块以外的内容（含发行版自带的设置）一律保留%s\n' "$C_DIM" "$C_RESET"
-        printf '  %s用户原有的 pool / server 行不会被动到%s\n' "$C_DIM" "$C_RESET"
-    fi
-    printf '  %s校时服务本身不卸载、不停止%s\n' "$C_DIM" "$C_RESET"
-
-    printf '\n'
-    if ! confirm "确认恢复默认?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    module_begin "执行"
-    if ! _time_ntp_conf_snapshot "$impl"; then
-        log_err "无法备份现有配置，为安全起见不做修改。"
-        module_end
-        return 1
-    fi
-    if (( has_ours )) && ! _time_ntp_servers_clear "$impl"; then
-        log_err "删除失败，正在回滚..."
-        _time_ntp_conf_rollback
-        module_end
-        return 1
-    fi
-    if (( stale )) && ! _time_ntp_stale_block_clear; then
-        log_err "清理主配置里的残留失败，正在回滚..."
-        _time_ntp_conf_rollback
-        module_end
-        return 1
-    fi
-    _time_ntp_conf_snapshot_cleanup
-    log_ok "已恢复发行版默认。"
-    _time_ntp_reload "$impl" ""
-    module_end
-}
-
-# ============================================================
-# 设置 NTP 服务器
-# ============================================================
-time_ntp_server() {
-    require_root
-
-    local impl='' conf='' cur='' i s='' servers='' custom_idx=0
-    local items=() srv='' mode=''
-    local ok_n=0 bad_n=0 unres_n=0 bad_list='' unres_list=''
-
-    module_begin "设置 NTP 服务器"
-
-    if ! impl="$(_time_ntp_impl)"; then
-        log_warn "系统里没有安装任何校时服务，暂时无处可写。"
-        log_info "请先执行「开启自动校时」装一个（那里会说明装的是哪个），再回来设置服务器。"
-        module_end
-        return 0
-    fi
-
-    conf="$(_time_ntp_conf "$impl")"
-    cur="$(_time_ntp_servers_current "$impl" | tr '\n' ' ')"
-    cur="${cur% }"
-
-    ui_section "当前状态"
-    ui_kv "校时实现" "$impl"
-    ui_kv "配置文件" "$conf"
-    if [[ -n "$cur" ]]; then
-        ui_kv "当前服务器" "$cur"
-    else
-        ui_kv "当前服务器" "本工具未配置过"
-    fi
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        srv="$(_time_td_timesync_srv)"
-        [[ -n "$srv" ]] && ui_kv "正在使用" "$srv"
-    fi
-
-    for (( i=0; i<${#NTP_SERVER_LIST[@]}; i++ )); do
-        items+=("${NTP_SERVER_LIST[i]}|${NTP_SERVER_NOTE[i]}")
-    done
-    custom_idx=${#items[@]}
-    items+=("手动输入地址|可填多个，空格分隔")
-    items+=("恢复默认|删掉本工具写的配置")
-
-    ui_menu "选择 NTP 服务器" items "← 放弃修改"
-    (( UI_CHOICE < 0 )) && return 0
-
-    if (( UI_CHOICE == custom_idx + 1 )); then
-        _time_ntp_server_restore "$impl"
-        return $?
-    fi
-
-    if (( UI_CHOICE == custom_idx )); then
-        module_begin "手动输入 NTP 服务器"
-        printf '  %s可填多个，用空格分隔。例: ntp.aliyun.com ntp.tencent.com%s\n\n' "$C_DIM" "$C_RESET"
-        while true; do
-            if ! ask "服务器地址（直接回车放弃）" ""; then
-                log_info "输入中断，已取消。"
-                return 0
-            fi
-            servers="${REPLY//,/ }"
-            [[ -n "${servers// /}" ]] || { log_info "未输入，已取消。"; return 0; }
-
-            # 逐个体检。只允许主机名 / IPv4 的字符集 —— 地址要拼进配置文件，
-            # 放行任意字符等于让用户能往配置里注任意内容
-            local bad=''
-            for s in $servers; do
-                [[ "$s" =~ ^[A-Za-z0-9._-]+$ ]] || { bad="$s"; break; }
-            done
-            if [[ -n "$bad" ]]; then
-                log_warn "「$bad」不是合法的服务器地址（只允许字母、数字与 . _ -）"
-                continue
-            fi
-            break
-        done
-    else
-        servers="${NTP_SERVER_LIST[UI_CHOICE]}"
-    fi
-
-    # ---- 探测：真发 NTP 请求，不只看 DNS ----
-    module_begin "探测服务器"
-    for s in $servers; do
-        case "$(_time_probe_ntp "$s")" in
-            ok)      log_ok "$s 应答正常"; ok_n=$(( ok_n + 1 )) ;;
-            nodns)   log_err "$s 解析不了（域名可能写错）"; bad_n=$(( bad_n + 1 )); bad_list+="$s " ;;
-            noresp)  log_warn "$s 无应答（UDP 123 可能不通）"; unres_n=$(( unres_n + 1 )); unres_list+="$s " ;;
-            *)       log_info "本机无法探测，跳过"; unres_n=$(( unres_n + 1 )); unres_list+="$s " ;;
-        esac
-    done
-
-    if (( bad_n > 0 )); then
-        log_err "有地址解析不了，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    # ---- 预览 ----
-    module_begin "确认变更"
-    ui_section "将写入"
-    ui_kv "配置文件" "$conf"
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        ui_kv "形式" "整份写入（这个文件由本工具独占）"
-        printf '  %s[Time]%s\n' "$C_DIM" "$C_RESET"
-        printf '  %sNTP=%s%s\n' "$C_BCYAN" "$servers" "$C_RESET"
-        printf '  %sFallbackNTP=%s\n' "$C_BCYAN" "$C_RESET"
-    else
-        ui_kv "形式" "在配置文件末尾追加一个带标记的块"
-        printf '  %s%s%s\n' "$C_DIM" "$TIME_BLOCK_BEGIN" "$C_RESET"
-        for s in $servers; do
-            printf '  %s+%s server %s iburst\n' "$C_GREEN" "$C_RESET" "$s"
-        done
-        printf '  %s%s%s\n' "$C_DIM" "$TIME_BLOCK_END" "$C_RESET"
-    fi
-
-    ui_section "不会改动"
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        printf '  %s主配置 %s 一字不动%s\n' "$C_DIM" "$TIME_TIMESYNCD_CONF" "$C_RESET"
-        printf '  %s它是 systemd 包的 conffile，交给 dpkg 管，升级时不会有提示%s\n' \
-            "$C_DIM" "$C_RESET"
-    else
-        printf '  %s标记块以外的内容一律保留，包括发行版自带的那份配置%s\n' "$C_DIM" "$C_RESET"
-        printf '  %s已有的 pool / server 行不会冲突：%s 会在多个源之间自动挑可达的%s\n' \
-            "$C_DIM" "$impl" "$C_RESET"
-    fi
-    printf '  %s时区、NTP 开关状态、软件包一律不动%s\n' "$C_DIM" "$C_RESET"
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        printf '\n  %sdrop-in 里的空 NTP= 是必需的：systemd 对 NTP= 是追加语义，%s\n' \
-            "$C_DIM" "$C_RESET"
-        printf '  %s不先清空的话主配置里的地址会并进来、被优先尝试。%s\n' "$C_DIM" "$C_RESET"
-        printf '  %sFallbackNTP= 同样留空，免得主服务器一不通就退回 pool.ntp.org。%s\n' \
-            "$C_DIM" "$C_RESET"
-    fi
-
-    # timesyncd 走全新部署：主配置与整个 drop-in 目录都会被清空
-    if [[ "$impl" == "systemd-timesyncd" ]]; then
-        ui_section "将删除的配置（全新部署）"
-        local found_conf=0 cf
-        if [[ -e "$TIME_TIMESYNCD_CONF" ]]; then
-            found_conf=1
-            printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TIME_TIMESYNCD_CONF"
-        fi
-        shopt -s nullglob
-        for cf in "$(dirname "$conf")"/*; do
-            [[ -f "$cf" ]] || continue
-            found_conf=1
-            printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$cf"
-        done
-        shopt -u nullglob
-        ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
-        printf '  %s原有的服务器设置不会保留，全部换成下面这些%s\n' "$C_DIM" "$C_RESET"
-    fi
-
-    ui_section "将备份（仅失败回滚用，成功后删除）"
-    if [[ -e "$conf" ]]; then
-        ui_kv "$conf" "整份复制到临时目录"
-    else
-        printf '  %s%s 不存在，将新建（回滚时会删掉它）%s\n' "$C_DIM" "$conf" "$C_RESET"
-    fi
-
-    if (( unres_n > 0 )); then
-        printf '\n'
-        log_warn "以下服务器没有应答: ${unres_list% }"
-        log_info "可能只是 UDP 123 出站被挡。仍可写入，但同步未必能成。"
-    fi
-
-    printf '\n'
-    if ! confirm "确认写入?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    # ---- 执行 ----
-    module_begin "执行"
-    if ! _time_ntp_conf_snapshot "$impl"; then
-        log_err "无法备份现有配置，为安全起见不做任何修改。"
-        _time_ntp_conf_snapshot_cleanup
-        module_end
-        return 1
-    fi
-
-    if ! _time_ntp_servers_write "$impl" "$servers"; then
-        log_err "写入失败，正在回滚..."
-        _time_ntp_conf_rollback
-        log_info "已恢复到变更前的状态。"
-        module_end
-        return 1
-    fi
-    log_ok "已写入 $conf"
-
-    # ---- 验证 ----
-    if ! mode="$(_time_ntp_servers_verify "$impl" "$servers")"; then
-        log_err "验证未通过（$mode），正在回滚..."
-        _time_ntp_conf_rollback
-        log_info "已恢复到变更前的状态。"
-        module_end
-        return 1
-    fi
-    log_ok "生效配置中已包含所选服务器"
-
-    _time_ntp_conf_snapshot_cleanup
-    _time_ntp_reload "$impl" "$servers"
-
-    ui_section "设置后"
-    ui_kv "配置文件" "$conf"
-    ui_kv "服务器" "$servers"
-    module_end
-}
-
-# ============================================================
 # 1) 状态查看（只读）
 # ============================================================
 time_status() {
@@ -5002,59 +4242,70 @@ time_status() {
             "$C_YELLOW" "$tz" "$TIME_ZONEINFO" "$C_RESET"
     fi
 
-    ui_section "自动校时"
-    local impl='' srv='' srvlist='' main_ntp=''
-    impl="$(_time_ntp_impl || true)"
+    ui_section "NTP 自动校时（固定 Cloudflare + Google）"
 
-    if _time_have_systemd; then
-        if [[ -n "$impl" ]]; then
-            if _time_ntp_active "$impl"; then
-                ui_kv "校时服务" "$impl（运行中）"
-            else
-                ui_kv "校时服务" "$impl（未运行）"
-            fi
+    ui_section "服务"
+    if _time_tsync_installed; then
+        if _time_tsync_active; then
+            ui_kv "systemd-timesyncd" "运行中"
         else
-            ui_kv "校时服务" "未安装"
+            ui_kv "systemd-timesyncd" "已安装，未运行"
         fi
+    else
+        ui_kv "systemd-timesyncd" "未安装"
+    fi
+    if _time_have_systemd; then
+        ui_kv "开机自启" "$(systemctl is-enabled systemd-timesyncd 2>/dev/null || echo 未知)"
         ui_kv "NTP 已启用" "$(_time_td_get NTP)"
         ui_kv "已同步" "$(_time_td_get NTPSynchronized)"
-        ui_kv "可启用 NTP" "$(_time_td_get CanNTP)"
-        ui_kv "RTC 走本地时间" "$(_time_td_get LocalRTC)"
     else
-        ui_kv "systemd" "未运行（timedatectl 不可用）"
-        ui_kv "校时服务" "${impl:-未安装}"
+        ui_kv "systemd" "未运行"
     fi
 
-    if _time_ntp_stale_block "$impl"; then
-        # 有 drop-in 时它不起作用，没有时它会生效 —— 两种情况都得说，
-        # 否则「删了 drop-in 怎么服务器还在」会变成一桩悬案
-        printf '  %s主配置 %s 里还有本工具写的一段（旧版本残留）%s\n' \
-            "$C_YELLOW" "$TIME_TIMESYNCD_CONF" "$C_RESET"
-        printf '  %s用「设置 NTP 服务器 → 恢复默认」可以把它清掉。%s\n' "$C_DIM" "$C_RESET"
+    ui_section "上游（本工具配置）"
+    local ours
+    ours="$(_time_tsync_ours)"
+    if [[ -n "${ours// /}" ]]; then
+        ui_kv "服务器" "${ours}"
+    else
+        ui_kv "服务器" "本工具未配置（启用后写死 Cloudflare + Google）"
     fi
+    local cur
+    cur="$(_time_tsync_current_server)"
+    [[ -n "$cur" ]] && ui_kv "正在使用" "$cur"
 
-    if [[ -n "$impl" ]]; then
-        srvlist="$(_time_ntp_servers_current "$impl" | tr '\n' ' ')"
-        srvlist="${srvlist% }"
-        if [[ -n "$srvlist" ]]; then
-            ui_kv "本工具配置" "$srvlist"
-        else
-            ui_kv "本工具配置" "未配置过（用发行版默认）"
-        fi
-        # 主配置里管理员自己写的 NTP= 正在被我们的 drop-in 压掉，得说清楚
-        if [[ -n "$srvlist" ]] && _time_ntp_main_has_ntp "$impl"; then
-            main_ntp="$(awk -F= '/^[[:space:]]*NTP=[[:space:]]*[^[:space:]]/ { v = $2 } END { print v }' \
-                "$TIME_TIMESYNCD_CONF" 2>/dev/null)"
-            printf '  %s主配置里的 NTP=%s 已被本工具的 drop-in 覆盖（不生效）%s\n' \
-                "$C_YELLOW" "${main_ntp:-…}" "$C_RESET"
-            printf '  %s要改回来: 用「恢复默认」删掉 drop-in，或直接重设服务器%s\n' \
-                "$C_DIM" "$C_RESET"
-        fi
-        if _time_have_systemd; then
-            srv="$(_time_td_timesync_srv)"
-            [[ -n "$srv" ]] && ui_kv "正在使用" "$srv"
-        fi
+    ui_section "当前时间"
+    ui_kv "本地时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+
+    ui_section "冲突的校时服务"
+    local found=0 u holders
+    while IFS= read -r u; do
+        [[ -n "$u" ]] || continue
+        found=1
+        printf '  %s!%s %s（%s）\n' "$C_YELLOW" "$C_RESET" "$u" \
+            "$(systemctl is-active "$u.service" 2>/dev/null || echo unknown)"
+    done < <(_time_tsync_conflict_units)
+    holders="$(_time_tsync_port123_holders)"
+    if [[ -n "$holders" ]]; then
+        found=1
+        printf '  %s!%s 123 端口被占用: %s\n' "$C_YELLOW" "$C_RESET" "$(printf '%s' "$holders" | tr '\n' ' ')"
     fi
+    ((found)) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
+
+    ui_section "启用时将被清空的配置"
+    local found_conf=0 f
+    if [[ -e "$TIME_TSYNC_MAIN_CONF" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TIME_TSYNC_MAIN_CONF"
+    fi
+    shopt -s nullglob
+    for f in "$TIME_TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_conf)) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
 
     ui_section "时区数据库"
     if [[ -d "$TIME_ZONEINFO" ]]; then
@@ -5448,248 +4699,724 @@ time_set_tz() {
 }
 
 # ============================================================
-# 3) 开启自动校时
+# NTP 自动校时（systemd-timesyncd，固定 Cloudflare + Google）
+#
+# chrony / ntpd 等视为冲突服务直接卸载，不再提供「通用 NTP 后端」分支。
 # ============================================================
+TIME_TSYNC_MAIN_CONF="${TIME_TSYNC_MAIN_CONF:-/etc/systemd/timesyncd.conf}"
+TIME_TSYNC_DROPIN_DIR="${TIME_TSYNC_DROPIN_DIR:-/etc/systemd/timesyncd.conf.d}"
+TIME_TSYNC_OUR_DROPIN="${TIME_TSYNC_OUR_DROPIN:-$TIME_TSYNC_DROPIN_DIR/99-vansour.conf}"
+TIME_TSYNC_STATE_DIR="${TIME_TSYNC_STATE_DIR:-/run/vansour-timesyncd}"
+TIME_TSYNC_WATCHDOG_UNIT="${TIME_TSYNC_WATCHDOG_UNIT:-vansour-timesyncd-rollback}"
+TIME_TSYNC_WATCHDOG_DELAY="${TIME_TSYNC_WATCHDOG_DELAY:-120}"
+TIME_TSYNC_WAIT_SYNC="${TIME_TSYNC_WAIT_SYNC:-15}"
+
+# 固定上游：只写域名，不写 IP。域名由 timesyncd 自己解析，
+# 解析走的是系统当前 DNS，所以不需要在这里区分 IPv4 / IPv6。
+TIME_TSYNC_SERVERS=(time.cloudflare.com time.google.com)
+
+# 会与 timesyncd 抢 123 端口的校时服务。单元名 -> 各发行版的包名。
+TIME_TSYNC_CONFLICT_UNITS=(chrony chronyd ntpd ntpsec openntpd ntpdate)
+TIME_TSYNC_CONFLICT_PKGS_DEB=(chrony ntp ntpsec openntpd ntpdate)
+TIME_TSYNC_CONFLICT_PKGS_RHEL=(chrony ntp ntpsec openntpd ntpdate)
+
+# 卸载预览里出现这些就整体中止 —— 与校时无关，丢了会伤系统。
+TIME_TSYNC_PURGE_FORBIDDEN=(systemd openssh-server linux-image grub initramfs-tools)
+
+_time_tsync_unit_installed() {
+    local u="$1" d
+    for d in /etc/systemd/system /run/systemd/system \
+             /usr/lib/systemd/system /lib/systemd/system; do
+        [[ -f "$d/$u.service" ]] && return 0
+    done
+    return 1
+}
+
+_time_tsync_installed() {
+    _time_tsync_unit_installed systemd-timesyncd
+}
+
+# 只查服务状态。timedatectl show 实测不会经 D-Bus 拉起服务
+# （与 resolvectl 不同），但 show-timesync 会，所以它只在服务已运行时用。
+_time_tsync_active() {
+    have_cmd systemctl || return 1
+    systemctl is-active --quiet systemd-timesyncd 2>/dev/null
+}
+
+_time_tsync_ntp_enabled() {
+    [[ "$(_time_td_get NTP)" == "yes" ]]
+}
+
+# 当前在跟谁同步。服务没在跑就返回空 —— 调用 show-timesync 会触发
+# D-Bus 激活，把用户手动停掉的服务拉起来（06 模块里踩过）。
+_time_tsync_current_server() {
+    local srv=''
+    _time_tsync_active || return 0
+    have_cmd timeout || return 0
+    srv="$(timeout 3 timedatectl show-timesync --property=ServerName --value 2>/dev/null)" || return 0
+    printf '%s' "$srv"
+}
+
+# 本工具配置的服务器（不含主配置里的 NTP=）。
+_time_tsync_ours() {
+    [[ -r "$TIME_TSYNC_OUR_DROPIN" ]] || return 0
+    grep -E '^[[:space:]]*NTP=' "$TIME_TSYNC_OUR_DROPIN" 2>/dev/null \
+        | tail -n1 | cut -d= -f2-
+}
+
+# 123 端口上不是 timesyncd 自己的监听者。
+_time_tsync_port123_holders() {
+    have_cmd ss || return 0
+    ss -Hlnup 'sport = :123' 2>/dev/null \
+        | grep -v 'systemd-timesyn' \
+        | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^users:/) { print $i; break } }' \
+        | sed 's/users:(("//; s/".*//' \
+        | sort -u
+}
+
+# ============================================================
+# 冲突探测
+# ============================================================
+_time_tsync_conflict_units() {
+    local u
+    for u in "${TIME_TSYNC_CONFLICT_UNITS[@]}"; do
+        _time_tsync_unit_installed "$u" && printf '%s\n' "$u"
+    done
+}
+
+_time_tsync_pkg_installed() {
+    case "$DISTRO_FAMILY" in
+        debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed' ;;
+        rhel)   rpm -q "$1" >/dev/null 2>&1 ;;
+        *)      return 1 ;;
+    esac
+}
+
+_time_tsync_conflict_pkgs() {
+    local list_name=""
+    case "$DISTRO_FAMILY" in
+        debian) list_name="TIME_TSYNC_CONFLICT_PKGS_DEB" ;;
+        rhel)   list_name="TIME_TSYNC_CONFLICT_PKGS_RHEL" ;;
+        *)      return 0 ;;
+    esac
+    local -n _tp="$list_name"
+    local p
+    for p in "${_tp[@]}"; do
+        _time_tsync_pkg_installed "$p" && printf '%s\n' "$p"
+    done
+}
+
+# 卸载模拟。输出每行一个包名，与 07/08 的实现保持同一套解析。
+_time_tsync_remove_simulate() {
+    (($#)) || return 0
+    case "$DISTRO_FAMILY" in
+        debian)
+            DEBIAN_FRONTEND=noninteractive apt-get remove -s -- "$@" 2>/dev/null \
+                | awk '
+                    /^The following packages will be REMOVED:/ { s = 1; next }
+                    !s { next }
+                    /^[0-9]+ upgraded/ || /^$/ { exit }
+                    { for (i = 1; i <= NF; i++) print $i }
+                '
+            ;;
+        *) printf '%s\n' "$@" ;;
+    esac
+}
+
+_time_tsync_purge_guard() {
+    local removal="$1" line bad tok
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        for tok in $line; do
+            tok="${tok%%:*}"
+            for bad in "${TIME_TSYNC_PURGE_FORBIDDEN[@]}"; do
+                if [[ "$tok" == "$bad" || "$tok" == "$bad"-* ]]; then
+                    printf '%s' "$tok"
+                    return 1
+                fi
+            done
+        done
+    done <<<"$removal"
+    return 0
+}
+
+# ============================================================
+# 现场快照 / 回滚
+# ============================================================
+_time_tsync_snapshot() {
+    local dir="$TIME_TSYNC_STATE_DIR" u state
+
+    rm -rf "$dir"
+    mkdir -p "$dir" || return 1
+
+    # 主配置与 drop-in 目录下的全部文件。启用时两者都会被删掉换成本
+    # 工具的一份，所以回滚必须把这些原样放回 —— 包括别的工具写的 drop-in。
+    # 主配置与我们自己的目标文件必须无条件列入（即使还不存在）——
+    # 回滚要负责把它们删掉，只记「当时存在的文件」会漏掉我们新建的那份。
+    local -a victims=("$TIME_TSYNC_MAIN_CONF" "$TIME_TSYNC_OUR_DROPIN")
+    local f
+    shopt -s nullglob
+    for f in "$TIME_TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        [[ "$f" == "$TIME_TSYNC_OUR_DROPIN" ]] && continue
+        victims+=("$f")
+    done
+    shopt -u nullglob
+    files_snapshot "$dir/conf" "${victims[@]}" || return 1
+
+    # 服务与 NTP 开关的原始状态
+    state="$(systemctl is-enabled systemd-timesyncd 2>/dev/null || true)"
+    printf '%s\n' "${state:-disabled}" >"$dir/was_enabled"
+    if _time_tsync_active; then printf '1\n' >"$dir/was_active"; else printf '0\n' >"$dir/was_active"; fi
+    printf '%s\n' "$(_time_td_get NTP || echo unknown)" >"$dir/ntp_was_enabled"
+
+    # 冲突单元状态
+    : >"$dir/units"
+    for u in "${TIME_TSYNC_CONFLICT_UNITS[@]}"; do
+        state="$(systemctl is-enabled "$u.service" 2>/dev/null || true)"
+        printf '%s %s\n' "$u" "${state:-not-found}" >>"$dir/units"
+    done
+
+    _time_tsync_snapshot_pkgs >"$dir/packages"
+    return 0
+}
+
+# 要记的包 = 冲突包 + 模拟卸载会连带删掉的包，输出 pkg=version。
+_time_tsync_snapshot_pkgs() {
+    local pkgs=() names=() p
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && pkgs+=("$p")
+    done < <(_time_tsync_conflict_pkgs)
+    ((${#pkgs[@]})) || return 0
+
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && names+=("$p")
+    done < <(
+        printf '%s\n' "${pkgs[@]}"
+        _time_tsync_remove_simulate "${pkgs[@]}" \
+            | grep -v '^$' \
+            | grep -vxF -f <(printf '%s\n' "${pkgs[@]}")
+    )
+
+    local n
+    for n in "${names[@]}"; do
+        case "$DISTRO_FAMILY" in
+            debian)
+                p="$(dpkg-query -W -f='${Version}' "$n" 2>/dev/null)"
+                [[ -n "$p" ]] && printf '%s=%s\n' "$n" "$p"
+                ;;
+            rhel)
+                p="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$n" 2>/dev/null)"
+                [[ -n "$p" && "$p" != *"not installed"* ]] && printf '%s=%s\n' "$n" "$p"
+                ;;
+        esac
+    done
+}
+
+# 回滚。先恢复配置与 NTP 开关，再重装软件包并恢复单元状态 ——
+# 校时失败不致命，顺序上反倒应该优先让原管理器恢复工作。
+_time_tsync_rollback() {
+    local dir="$TIME_TSYNC_STATE_DIR"
+    local u state spec
+    local specs=() names=()
+
+    if [[ ! -d "$dir" ]]; then
+        log_warn "找不到现场快照 $dir，无法自动回滚。"
+        return 1
+    fi
+
+    log_info "正在回滚到迁移前的状态..."
+
+    # 1) 主配置与 drop-in 全部还原（原本没有的会被删掉）
+    files_restore "$dir/conf"
+
+    # 2) 重装软件包
+    while IFS= read -r spec; do
+        [[ -n "$spec" ]] || continue
+        specs+=("$spec")
+        names+=("${spec%%=*}")
+    done <"$dir/packages" 2>/dev/null
+    if ((${#specs[@]})); then
+        log_info "重新安装 ${#specs[@]} 个软件包..."
+        case "$DISTRO_FAMILY" in
+            debian)
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
+                    -- "${specs[@]}" >/dev/null 2>&1 \
+                    || log_warn "重装软件包失败，请手动执行: apt-get install ${names[*]}"
+                ;;
+            rhel)
+                dnf install -y -- "${names[@]}" >/dev/null 2>&1 \
+                    || log_warn "重装软件包失败，请手动执行: dnf install ${names[*]}"
+                ;;
+        esac
+    fi
+
+    # 3) 恢复冲突单元
+    while read -r u state; do
+        [[ -n "$u" ]] || continue
+        [[ "$state" == "not-found" ]] && continue
+        systemctl unmask "$u.service" >/dev/null 2>&1 || true
+        case "$state" in
+            enabled)
+                systemctl enable "$u.service" >/dev/null 2>&1 || true
+                systemctl start "$u.service" >/dev/null 2>&1 || true
+                ;;
+            masked) systemctl mask "$u.service" >/dev/null 2>&1 || true ;;
+            *)      systemctl disable "$u.service" >/dev/null 2>&1 || true ;;
+        esac
+    done <"$dir/units" 2>/dev/null
+
+    # 4) timesyncd 的服务状态与 NTP 开关
+    if [[ -f "$dir/was_enabled" ]]; then
+        case "$(cat "$dir/was_enabled")" in
+            enabled) systemctl enable systemd-timesyncd >/dev/null 2>&1 || true ;;
+            masked)  systemctl mask systemd-timesyncd >/dev/null 2>&1 || true ;;
+            *)       systemctl disable systemd-timesyncd >/dev/null 2>&1 || true ;;
+        esac
+    fi
+    if [[ -f "$dir/was_active" ]] && [[ "$(cat "$dir/was_active")" == "0" ]]; then
+        systemctl stop systemd-timesyncd >/dev/null 2>&1 || true
+    else
+        systemctl restart systemd-timesyncd >/dev/null 2>&1 || true
+    fi
+    if [[ -f "$dir/ntp_was_enabled" ]]; then
+        case "$(cat "$dir/ntp_was_enabled")" in
+            yes) timedatectl set-ntp true  >/dev/null 2>&1 || true ;;
+            no)  timedatectl set-ntp false >/dev/null 2>&1 || true ;;
+        esac
+    fi
+
+    rm -rf "$dir"
+    log_ok "回滚完成。"
+    return 0
+}
+
+# ============================================================
+# 看门狗（与 07/08 同一套做法）
+# ============================================================
+_time_tsync_watchdog_arm() {
+    local script="$TIME_TSYNC_STATE_DIR/rollback.sh"
+    mkdir -p "$TIME_TSYNC_STATE_DIR" || return 1
+
+    {
+        printf '#!/usr/bin/env bash\nset -uo pipefail\n'
+        declare -f have_cmd log_info log_warn log_ok log_err log_debug \
+                    _time_tsync_active _time_tsync_rollback _time_td_get \
+                    files_restore _ts _log_write _log_rotate
+        # 脚本带 set -u：每个被引用的变量都必须有确定的值，少一个就当场退出。
+        printf 'TIME_TSYNC_STATE_DIR=%q\n' "$TIME_TSYNC_STATE_DIR"
+        printf 'TIME_TSYNC_MAIN_CONF=%q\n' "$TIME_TSYNC_MAIN_CONF"
+        printf 'TIME_TSYNC_DROPIN_DIR=%q\n' "$TIME_TSYNC_DROPIN_DIR"
+        printf 'TIME_TSYNC_OUR_DROPIN=%q\n' "$TIME_TSYNC_OUR_DROPIN"
+        printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
+        printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
+            "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
+        printf 'LOG_LEVEL=%q LOG_MAX_BYTES=%q LOG_FILE=%q\n' \
+            "${LOG_LEVEL:-info}" "${LOG_MAX_BYTES:-1048576}" "${LOG_FILE:-/var/log/linux-toolkit.log}"
+        printf '\n'
+        printf 'if [[ -e %q ]]; then\n' "$TIME_TSYNC_STATE_DIR/confirmed"
+        printf '  echo "已确认校时正常，跳过回滚"\n'
+        printf 'else\n'
+        printf '  echo "未在时限内确认，开始自动回滚"\n'
+        printf '  _time_tsync_rollback\n'
+        printf 'fi\n'
+        printf 'rm -rf %q\n' "$TIME_TSYNC_STATE_DIR"
+    } >"$script" || return 1
+    chmod +x "$script" || return 1
+
+    have_cmd systemctl || return 1
+    systemctl reset-failed "$TIME_TSYNC_WATCHDOG_UNIT.timer" "$TIME_TSYNC_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    systemd-run --unit="$TIME_TSYNC_WATCHDOG_UNIT" --on-active="$TIME_TSYNC_WATCHDOG_DELAY" \
+        --description="timesyncd 迁移看门狗（超时自动回滚）" \
+        /bin/bash "$script" >/dev/null 2>&1 || {
+        log_err "无法启动看门狗（systemd-run 失败）。"
+        return 1
+    }
+    log_ok "看门狗已启动：${TIME_TSYNC_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
+    return 0
+}
+
+_time_tsync_watchdog_confirm() {
+    mkdir -p "$TIME_TSYNC_STATE_DIR" && : >"$TIME_TSYNC_STATE_DIR/confirmed" || return 1
+    systemctl stop "$TIME_TSYNC_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$TIME_TSYNC_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$TIME_TSYNC_WATCHDOG_UNIT.timer" "$TIME_TSYNC_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    return 0
+}
+
+_time_tsync_watchdog_cleanup() {
+    systemctl stop "$TIME_TSYNC_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
+    systemctl stop "$TIME_TSYNC_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "$TIME_TSYNC_WATCHDOG_UNIT.timer" "$TIME_TSYNC_WATCHDOG_UNIT.service" \
+        >/dev/null 2>&1 || true
+    rm -rf "$TIME_TSYNC_STATE_DIR"
+    return 0
+}
+
+# ============================================================
+# 写入 / 验证
+# ============================================================
+# 写 drop-in。空 NTP= 是必需的：NTP= 在 systemd 里是追加语义，
+# 不先清空的话主配置里原有的地址会并进来、被优先尝试。
+# FallbackNTP 留空，避免服务器都不通时退回编译进二进制的 pool.ntp.org，
+# 与「固定 Cloudflare + Google」相悖。
+_time_tsync_write_dropin() {
+    local tmp servers="$*"
+    mkdir -p "$TIME_TSYNC_DROPIN_DIR" || return 1
+    tmp="$(mktemp)" || return 1
+    {
+        printf '# 由 Linux 一键配置脚本生成，请勿手工编辑\n'
+        printf '# 生成方式: 「systemd-timesyncd → 启用 systemd-timesyncd」\n'
+        printf '[Time]\n'
+        printf 'NTP=\n'
+        printf 'NTP=%s\n' "$servers"
+        printf 'FallbackNTP=\n'
+    } >"$tmp" || { rm -f "$tmp"; return 1; }
+    install -m 0644 "$tmp" "$TIME_TSYNC_OUR_DROPIN" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    return 0
+}
+
+# 写完后验证。
+#   服务在跑、NTP 开关为开、drop-in 里确实是我们要的服务器。
+# 首次同步是否完成只作提示：它依赖出站 UDP 123，慢或不通都不代表
+# 配置失败，更不该因此回滚 —— 回滚反而会把用户的原管理器卸了又装。
+_time_tsync_verify() {
+    _time_tsync_active || { printf 'systemd-timesyncd 没有在运行'; return 1; }
+    _time_tsync_ntp_enabled || { printf 'NTP 自动校时开关未打开'; return 1; }
+
+    local s
+    for s in "${TIME_TSYNC_SERVERS[@]}"; do
+        grep -qF -- "$s" "$TIME_TSYNC_OUR_DROPIN" 2>/dev/null \
+            || { printf '%s 里没有 %s' "$TIME_TSYNC_OUR_DROPIN" "$s"; return 1; }
+    done
+    return 0
+}
+
+# 等首次同步，只用于展示结果。
+_time_tsync_wait_sync() {
+    local i
+    ((TIME_TSYNC_WAIT_SYNC > 0)) || return 1
+    for ((i = 0; i < TIME_TSYNC_WAIT_SYNC; i++)); do
+        [[ "$(_time_td_get NTPSynchronized)" == "yes" ]] && { printf '\n'; return 0; }
+        printf '.'
+        sleep 1
+    done
+    printf '\n'
+    return 1
+}
+
+# ============================================================
+# 界面
+# ============================================================
+
+# ------------------------------------------------------------
+# 启用
+# ------------------------------------------------------------
 time_ntp_on() {
     require_root
 
-    module_begin "开启自动校时"
-
     if ! _time_have_systemd; then
-        _time_ntp_on_nosystemd
-        return $?
+        module_begin "启用 systemd-timesyncd"
+        log_err "当前系统没有运行 systemd，无法使用 systemd-timesyncd。"
+        log_info "非 systemd 系统请用 chrony / openntpd 这类独立校时服务。"
+        module_end
+        return 1
     fi
 
-    local unit='' pkg='' ntp='' can=''
-    unit="$(_time_ntp_unit || true)"
-    ntp="$(_time_td_get NTP)"
-    can="$(_time_td_get CanNTP)"
+    module_begin "启用 systemd-timesyncd"
 
-    ui_section "当前状态"
-    if [[ -n "$unit" ]]; then
-        if _time_ntp_active "$unit"; then
-            ui_kv "校时服务" "$unit（运行中）"
-        else
-            ui_kv "校时服务" "$unit（未运行）"
-        fi
-    else
-        ui_kv "校时服务" "未安装"
-    fi
-    ui_kv "NTP 已启用" "$ntp"
-    ui_kv "已同步" "$(_time_td_get NTPSynchronized)"
-
-    if [[ "$ntp" == "yes" ]]; then
-        log_info "NTP 自动校时已经是开启状态，无需重复开启。"
+    # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启校时服务
+    if _time_tsync_active && _time_tsync_ntp_enabled && [[ -e "$TIME_TSYNC_OUR_DROPIN" ]] \
+       && [[ ! -e "$TIME_TSYNC_MAIN_CONF" ]] \
+       && [[ "$(_time_tsync_ours)" == "${TIME_TSYNC_SERVERS[*]}" ]]; then
+        log_info "systemd-timesyncd 已在运行，NTP 已启用，服务器已固定为 ${TIME_TSYNC_SERVERS[*]}。"
+        log_info "无需重复启用。"
         module_end
         return 0
     fi
 
-    # CanNTP 就是 timedated 判断「有没有可用的校时服务」的那个条件，
-    # 为 no 时直接调 set-ntp 只会拿到 "NTP not supported" 这句没用的报错
-    if [[ -z "$unit" ]]; then
-        pkg="$(_time_ntp_pkg)"
-    elif [[ "$can" != "yes" ]]; then
-        log_warn "已有 $unit 但系统报告 NTP 不可启用，仍尝试直接启用服务。"
+    # ---- 冲突 ----
+    local units=() pkgs=() u
+    while IFS= read -r u; do [[ -n "$u" ]] && units+=("$u"); done < <(_time_tsync_conflict_units)
+    local p
+    while IFS= read -r p; do [[ -n "$p" ]] && pkgs+=("$p"); done < <(_time_tsync_conflict_pkgs)
+
+    local removal=''
+    if ((${#pkgs[@]})); then
+        removal="$(_time_tsync_remove_simulate "${pkgs[@]}")"
+        local bad
+        if ! bad="$(_time_tsync_purge_guard "$removal")"; then
+            log_err "卸载预览里包含关键包「$bad」，已中止，未做任何修改。"
+            printf '%s\n' "$removal" | sed 's/^/    /'
+            module_end
+            return 1
+        fi
+    fi
+
+    local holders
+    holders="$(_time_tsync_port123_holders)"
+    if [[ -n "$holders" ]]; then
+        log_warn "123 端口被这些程序占用: $(printf '%s' "$holders" | tr '\n' ' ')"
+    fi
+
+    # ---- 预览 ----
+    module_begin "启用 systemd-timesyncd · 确认"
+    ui_section "当前状态"
+    ui_kv "服务" "$(_time_tsync_active && echo 运行中 || echo 未运行)"
+    ui_kv "NTP 已启用" "$(_time_td_get NTP)"
+    ui_kv "已同步" "$(_time_td_get NTPSynchronized)"
+
+    ui_section "将写入的上游（固定）"
+    local s
+    for s in "${TIME_TSYNC_SERVERS[@]}"; do
+        printf '  %s%s%s\n' "$C_BCYAN" "$s" "$C_RESET"
+    done
+    ui_kv "文件" "$TIME_TSYNC_OUR_DROPIN"
+
+    ui_section "将删除的配置（全新部署）"
+    local found_conf=0 f
+    if [[ -e "$TIME_TSYNC_MAIN_CONF" ]]; then
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TIME_TSYNC_MAIN_CONF"
+    fi
+    shopt -s nullglob
+    for f in "$TIME_TSYNC_DROPIN_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        found_conf=1
+        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
+    done
+    shopt -u nullglob
+    ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s原有的服务器设置不会保留，全部换成下面这两台%s\n' "$C_DIM" "$C_RESET"
+
+    if ((${#units[@]})) || ((${#pkgs[@]})); then
+        ui_section "将停止并卸载的冲突服务"
+        for u in "${units[@]}"; do
+            printf '  %s-%s %s.service\n' "$C_RED" "$C_RESET" "$u"
+        done
+        if ((${#pkgs[@]})); then
+            printf '\n'
+            ui_section "将卸载的软件包（含连带依赖）"
+            printf '%s\n' "$removal" | sed 's/^/  /'
+        fi
     fi
 
     ui_section "将执行"
-    if [[ -n "$pkg" ]]; then
-        printf '  %s+%s 安装软件包 %s%s%s 并刷新软件源缓存\n' \
-            "$C_GREEN" "$C_RESET" "$C_BOLD" "$pkg" "$C_RESET"
-    fi
-    printf '  %s*%s 启用并启动校时服务\n' "$C_GREEN" "$C_RESET"
-    printf '  %s*%s 打开 NTP 自动校时开关\n' "$C_GREEN" "$C_RESET"
+    printf '  1. 写入固定服务器到 %s\n' "$TIME_TSYNC_OUR_DROPIN"
+    printf '  2. 启用并启动 systemd-timesyncd\n'
+    printf '  3. 打开 NTP 自动校时开关（timedatectl set-ntp true）\n'
+    printf '  4. 验证服务与开关，失败自动回滚\n'
 
-    ui_section "不受影响"
-    printf '  %s系统时区与 %s 一律不动%s\n' "$C_DIM" "$TIME_LOCALTIME" "$C_RESET"
-    printf '  %s只新增依赖，不卸载任何已有软件%s\n' "$C_DIM" "$C_RESET"
-    printf '\n  %s首次同步可能需要十几秒；出站 UDP 123 被挡时无法同步。%s\n' \
+    ui_section "不会改动"
+    printf '  %s不修改时区、不修改系统时间、不动硬件时钟%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s不卸载任何与校时无关的软件包%s\n' "$C_DIM" "$C_RESET"
+    printf '\n  %s首次同步需要出站 UDP 123；被挡时不影响配置生效。%s\n' \
         "$C_DIM" "$C_RESET"
 
     printf '\n'
-    if ! confirm "确认执行?" n; then
+    if ! confirm "确认启用?" n; then
         log_info "已取消，未做任何修改。"
         module_end
         return 0
     fi
 
-    # ---- 执行 ----
-    module_begin "执行"
-    if [[ -n "$pkg" ]]; then
+    # ---- 快照 + 看门狗 ----
+    module_begin "启用 systemd-timesyncd · 执行"
+    if ! _time_tsync_snapshot; then
+        log_err "无法保存现场快照，为安全起见不做任何修改。"
+        module_end
+        return 1
+    fi
+    log_ok "现场已保存到 $TIME_TSYNC_STATE_DIR"
+
+    if ! _time_tsync_watchdog_arm; then
+        log_err "无法启动自动回滚看门狗，为避免失联不做任何修改。"
+        _time_tsync_watchdog_cleanup
+        module_end
+        return 1
+    fi
+
+    # ---- 1. 安装（如果需要）----
+    if ! _time_tsync_installed; then
+        ui_section "安装 systemd-timesyncd"
         pkg_refresh >/dev/null 2>&1 || true
-        if ! pkg_install "$pkg"; then
-            log_warn "$pkg 安装失败，改试 chrony ..."
-            pkg='chrony'
-            if ! pkg_install "$pkg"; then
-                log_err "systemd-timesyncd 与 chrony 都装不上，请手动安装后重试。"
-                module_end
-                return 1
-            fi
-        fi
-        unit="$(_time_ntp_unit || true)"
-        if [[ -z "$unit" ]]; then
-            log_err "软件包装上了但找不到校时服务单元，请手动检查。"
+        case "$DISTRO_FAMILY" in
+            debian) pkg_install systemd-timesyncd || true ;;
+            rhel)   pkg_install systemd-timesyncd || true ;;
+            *)      log_warn "当前发行版不支持自动安装，请手动安装 systemd-timesyncd。" ;;
+        esac
+        if ! _time_tsync_installed; then
+            log_err "未找到 systemd-timesyncd 服务单元，无法继续，正在回滚..."
+            _time_tsync_watchdog_cleanup
+            _time_tsync_rollback
             module_end
             return 1
         fi
-        log_ok "已安装 $pkg（服务单元 $unit）"
+        log_ok "已安装 systemd-timesyncd"
     fi
 
-    # timedated 在自己启动时就把「系统里有哪些校时服务」查好并缓存了，
-    # 之后新装的包它并不知道。实测（systemd 257）：装完 systemd-timesyncd，
-    # 单元已 enabled+active，CanNTP 却仍是 no，set-ntp true 直接返回
-    # "NTP not supported"；重启 systemd-timedated 后立刻变 yes 并成功。
-    # 不处理这条，「缺服务 → 装一个 → 启用」这个最常见的场景就会
-    # 「装成功了但启用失败」，还得用户重启机器才能好。
-    if [[ -n "$unit" && "$can" != "yes" ]]; then
-        log_info "让 systemd 重新识别校时服务（重启 systemd-timedated）"
+    # ---- 2. 清空原有配置，再写我们那一份 ----
+    # 全新部署语义：主配置与 drop-in 目录下的所有文件都删掉，只留
+    # $TIME_TSYNC_OUR_DROPIN。留着主配置是没有意义的 —— NTP= 是追加语义，
+    # 主配置里的地址会并进来被优先尝试，等于「写死了又没写死」。
+    ui_section "清空并写入配置"
+    rm -f "$TIME_TSYNC_MAIN_CONF" 2>/dev/null || true
+    files_clear_dir "$TIME_TSYNC_DROPIN_DIR"
+    log_ok "已清空 $TIME_TSYNC_MAIN_CONF 与 $TIME_TSYNC_DROPIN_DIR"
+
+    if ! _time_tsync_write_dropin "${TIME_TSYNC_SERVERS[@]}"; then
+        log_err "写入 $TIME_TSYNC_OUR_DROPIN 失败，正在回滚..."
+        _time_tsync_watchdog_cleanup
+        _time_tsync_rollback
+        module_end
+        return 1
+    fi
+    log_ok "已写入服务器: ${TIME_TSYNC_SERVERS[*]}"
+
+    # ---- 3. 启动服务 + 打开 NTP ----
+    ui_section "启动服务"
+    systemctl enable systemd-timesyncd >/dev/null 2>&1 || true
+    # 用 enable + restart，不用 enable --now：包安装过程可能已把服务拉起，
+    # --now 对已在跑的服务不会重启，刚写的 drop-in 就加载不进去。
+    if ! systemctl restart systemd-timesyncd 2>/dev/null; then
+        log_err "启动 systemd-timesyncd 失败，正在回滚..."
+        _time_tsync_watchdog_cleanup
+        _time_tsync_rollback
+        module_end
+        return 1
+    fi
+
+    # timedated 会把「系统里有哪些校时服务」缓存起来，刚装好的包它不知道，
+    # 于是 set-ntp 直接返回 "NTP not supported"。重启 timedated 让它重扫。
+    if [[ "$(_time_td_get NTP)" != "yes" ]]; then
         systemctl restart systemd-timedated >/dev/null 2>&1 || true
-        can="$(_time_td_get CanNTP)"
-        log_debug "刷新后 CanNTP=$can"
     fi
-
     if ! timedatectl set-ntp true 2>/dev/null; then
         log_warn "timedatectl set-ntp 失败，改用直接启用服务..."
-        if ! systemctl enable --now "$unit.service" >/dev/null 2>&1; then
-            log_err "启用 $unit 失败。"
-            log_info "排查: systemctl status $unit.service"
+        if ! systemctl enable --now systemd-timesyncd >/dev/null 2>&1; then
+            log_err "启用校时失败，正在回滚..."
+            _time_tsync_watchdog_cleanup
+            _time_tsync_rollback
             module_end
             return 1
         fi
     fi
 
-    # ---- 验证 ----
+    # ---- 4. 验证 ----
+    ui_section "验证"
     local i
-    for (( i=0; i<10; i++ )); do
-        ntp="$(_time_td_get NTP)"
-        [[ "$ntp" == "yes" ]] && break
+    for ((i = 0; i < 20; i++)); do
+        _time_tsync_ntp_enabled && break
         sleep 0.5
     done
-    if [[ "$ntp" != "yes" ]]; then
-        log_err "启用后 NTP 状态仍是 ${ntp:-未知}，未生效。"
-        log_info "排查: systemctl status $unit.service; journalctl -u $unit.service -n 30"
+
+    local why=''
+    if ! why="$(_time_tsync_verify)"; then
+        log_err "验证未通过（$why），正在回滚..."
+        _time_tsync_watchdog_cleanup
+        _time_tsync_rollback
         module_end
         return 1
     fi
-    log_ok "NTP 自动校时已启用（$unit）"
+    log_ok "配置已生效，服务器固定为 ${TIME_TSYNC_SERVERS[*]}。"
 
-    printf '\n  %s等待首次同步（最多 %s 秒）' "$C_DIM" "$TIME_SYNC_WAIT"
-    if _time_ntp_wait_sync; then
+    printf '\n  %s等待首次同步（最多 %s 秒）' "$C_DIM" "$TIME_TSYNC_WAIT_SYNC"
+    if _time_tsync_wait_sync; then
         log_ok "系统时钟已同步。"
     else
-        # 不因为首次同步慢就回滚 —— 开 NTP 是配置变更，生效是异步的
-        log_warn "等待 ${TIME_SYNC_WAIT} 秒仍未同步，这不代表失败。"
-        log_info "常见原因: 出站 UDP 123 被防火墙挡住、网络不通、或首次同步尚未完成。"
-        log_info "稍后可再看: timedatectl show -p NTPSynchronized"
+        log_warn "等待 ${TIME_TSYNC_WAIT_SYNC} 秒仍未同步，这不代表配置失败。"
+        log_info "常见原因: 出站 UDP 123 被挡、网络不通、或首次同步尚未完成。"
     fi
 
-    local srv
-    srv="$(_time_td_timesync_srv)"
-    [[ -n "$srv" ]] && ui_kv "同步服务器" "$srv"
-    ui_kv "本地时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+    # ---- 5. 卸载冲突服务 ----
+    if ((${#units[@]})) || ((${#pkgs[@]})); then
+        ui_section "移除冲突服务"
+        for u in "${units[@]}"; do
+            if systemctl stop "$u.service" >/dev/null 2>&1; then
+                log_ok "已停止 $u"
+            fi
+            systemctl disable "$u.service" >/dev/null 2>&1 || true
+        done
+        if ((${#pkgs[@]})); then
+            case "$DISTRO_FAMILY" in
+                debian)
+                    DEBIAN_FRONTEND=noninteractive apt-get remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
+                        || { log_err "卸载失败，正在回滚..."; _time_tsync_watchdog_cleanup; _time_tsync_rollback; module_end; return 1; }
+                    ;;
+                rhel)
+                    dnf remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
+                        || { log_err "卸载失败，正在回滚..."; _time_tsync_watchdog_cleanup; _time_tsync_rollback; module_end; return 1; }
+                    ;;
+                *)
+                    log_warn "当前发行版不支持自动卸载，请手动移除: ${pkgs[*]}"
+                    ;;
+            esac
+            log_ok "已卸载: ${pkgs[*]}"
+        fi
 
-    module_end
-}
-
-# 没有 systemd 的系统（Alpine/Devuan）：用 chrony + 系统自带 init
-_time_ntp_on_nosystemd() {
-    local pkg='chrony' need_install=0 ran=0
-
-    have_cmd chronyd || need_install=1
-
-    ui_section "当前状态"
-    ui_kv "systemd" "未运行"
-    if have_cmd chronyd; then
-        ui_kv "chronyd" "已安装"
-    else
-        ui_kv "chronyd" "未安装"
-    fi
-
-    ui_section "将执行"
-    if (( need_install )); then
-        printf '  %s+%s 安装软件包 %s\n' "$C_GREEN" "$C_RESET" "$pkg"
-    fi
-    printf '  %s*%s 启动 chronyd 并设为开机自启\n' "$C_GREEN" "$C_RESET"
-
-    ui_section "不受影响"
-    printf '  %s系统时区与 %s 一律不动%s\n' "$C_DIM" "$TIME_LOCALTIME" "$C_RESET"
-
-    printf '\n'
-    if ! confirm "确认执行?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    module_begin "执行"
-    if (( need_install )); then
-        pkg_refresh >/dev/null 2>&1 || true
-        if ! pkg_install "$pkg"; then
-            log_err "安装 $pkg 失败。"
+        # 卸载可能把刚验证过的服务弄坏，必须再验一次
+        local post=''
+        if ! post="$(_time_tsync_verify)"; then
+            log_err "卸载冲突服务后验证失败（$post），正在回滚..."
+            _time_tsync_watchdog_cleanup
+            _time_tsync_rollback
             module_end
             return 1
         fi
+        log_ok "卸载后复验通过。"
     fi
 
-    if have_cmd rc-update; then
-        rc-update add chronyd default >/dev/null 2>&1 || log_warn "rc-update 设置自启失败"
-        ran=1
-    elif have_cmd update-rc.d; then
-        update-rc.d chronyd defaults >/dev/null 2>&1 || log_warn "update-rc.d 设置自启失败"
-        ran=1
-    fi
-
-    if have_cmd rc-service; then
-        rc-service chronyd start >/dev/null 2>&1 || { log_err "启动 chronyd 失败。"; module_end; return 1; }
-        ran=1
-    elif have_cmd service; then
-        service chronyd start >/dev/null 2>&1 || { log_err "启动 chronyd 失败。"; module_end; return 1; }
-        ran=1
-    fi
-
-    if (( ! ran )); then
-        log_warn "没找到可用的服务管理命令，chronyd 已安装但未启动。"
-        log_info "请手动启动: rc-service chronyd start 或 service chronyd start"
+    # ---- 6. 确认 ----
+    ui_section "确认校时"
+    printf '\n'
+    log_warn "请确认: timedatectl（看 NTP service: active / System clock synchronized: yes）。"
+    log_warn "若 ${TIME_TSYNC_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚。"
+    printf '\n'
+    if confirm "校时是否正常？" y; then
+        _time_tsync_watchdog_confirm
+        _time_tsync_watchdog_cleanup
+        log_ok "已确认，看门狗已撤销。"
+    else
+        log_info "正在立即回滚（不等看门狗）..."
+        _time_tsync_watchdog_cleanup
+        _time_tsync_rollback
         module_end
         return 1
     fi
 
-    log_ok "chronyd 已启动并设为开机自启。"
-    _time_chrony_offset
+    ui_section "完成"
+    ui_kv "服务器" "${TIME_TSYNC_SERVERS[*]}"
+    ui_kv "配置" "$TIME_TSYNC_OUR_DROPIN"
+    ui_kv "NTP 已启用" "$(_time_td_get NTP)"
+    ui_kv "已同步" "$(_time_td_get NTPSynchronized)"
+    ui_kv "本地时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
     module_end
-    return 0
 }
 
-# chrony 量到的系统时钟偏移，能取到就打印一行（取不到就什么也不说）
-_time_chrony_offset() {
-    local off=''
-    have_cmd chronyc || return 0
-    off="$(chronyc tracking 2>/dev/null | awk -F': *' '/^System time/ { print $2 }')"
-    [[ -n "$off" ]] && ui_kv "系统时钟偏移" "$off"
-    return 0
-}
 
 # ============================================================
-# 4) 关闭自动校时
+# 关闭自动校时
 # ============================================================
 time_ntp_off() {
     require_root
 
     module_begin "关闭自动校时"
 
-    local unit='' ntp='' i
-
     if ! _time_have_systemd; then
-        _time_ntp_off_nosystemd
-        return $?
+        log_err "当前系统没有运行 systemd，无法使用 systemd-timesyncd。"
+        module_end
+        return 1
     fi
 
-    unit="$(_time_ntp_unit || true)"
+    local ntp='' i
     ntp="$(_time_td_get NTP)"
 
     ui_section "当前状态"
     ui_kv "NTP 已启用" "$ntp"
-    ui_kv "校时服务" "${unit:-未安装}"
+    ui_kv "校时服务" "$(_time_tsync_installed && echo systemd-timesyncd || echo 未安装)"
 
     if [[ "$ntp" != "yes" ]]; then
         log_info "NTP 自动校时本来就是关闭的，无需操作。"
@@ -5698,13 +5425,15 @@ time_ntp_off() {
     fi
 
     ui_section "将执行"
-    printf '  %s-%s 停用并禁止开机自启校时服务\n' "$C_RED" "$C_RESET"
+    printf '  %s-%s 停用并禁止开机自启 systemd-timesyncd\n' "$C_RED" "$C_RESET"
     printf '  %s-%s 关闭 NTP 自动校时开关\n' "$C_RED" "$C_RESET"
 
     ui_section "不会做的事"
-    printf '  %s不卸载任何软件包%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s不卸载软件包%s\n' "$C_DIM" "$C_RESET"
     printf '  %s不改系统时区、不动 %s%s\n' "$C_DIM" "$TIME_LOCALTIME" "$C_RESET"
-    printf '  %s不修改系统时间（当前时间会保持，只是不再自动校正）%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s不修改系统时间（当前时间保持，只是不再自动校正）%s\n' "$C_DIM" "$C_RESET"
+    printf '  %s不删除 %s（下次启用时继续沿用）%s\n' \
+        "$C_DIM" "$TIME_TSYNC_OUR_DROPIN" "$C_RESET"
 
     printf '\n'
     if ! confirm "确认关闭自动校时?" n; then
@@ -5714,116 +5443,61 @@ time_ntp_off() {
     fi
 
     module_begin "执行"
-    timedatectl set-ntp false 2>/dev/null || log_warn "timedatectl set-ntp false 失败，改用直接停用服务"
+    timedatectl set-ntp false 2>/dev/null \
+        || log_warn "timedatectl set-ntp false 失败，改用直接停用服务"
 
-    for (( i=0; i<10; i++ )); do
+    for ((i = 0; i < 10; i++)); do
         ntp="$(_time_td_get NTP)"
         [[ "$ntp" == "no" ]] && break
         sleep 0.5
     done
 
     if [[ "$ntp" == "no" ]]; then
-        # set-ntp false 通常已经停了服务；这里再兜一次，确保没有残留的自启
-        [[ -n "$unit" ]] && systemctl disable --now "$unit.service" >/dev/null 2>&1
+        systemctl disable --now systemd-timesyncd >/dev/null 2>&1 || true
         log_ok "NTP 自动校时已关闭，系统时间保持当前值不再自动校正。"
     else
         log_warn "NTP 状态仍是 ${ntp:-未知}，可能没关干净。"
-        log_info "排查: systemctl status ${unit:-systemd-timesyncd}.service"
+        log_info "排查: systemctl status systemd-timesyncd.service"
     fi
 
-    module_end
-}
-
-_time_ntp_off_nosystemd() {
-    local stopped=0
-
-    ui_section "当前状态"
-    ui_kv "systemd" "未运行"
-
-    if ! have_cmd chronyd; then
-        log_info "系统里没有 chronyd，无需操作。"
-        module_end
-        return 0
-    fi
-
-    ui_section "将执行"
-    printf '  %s-%s 停止 chronyd 并取消开机自启\n' "$C_RED" "$C_RESET"
-    ui_section "不会做的事"
-    printf '  %s不卸载软件包，不改时区%s\n' "$C_DIM" "$C_RESET"
-
-    printf '\n'
-    if ! confirm "确认关闭自动校时?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    module_begin "执行"
-    if have_cmd rc-service; then
-        rc-service chronyd stop >/dev/null 2>&1 && stopped=1
-        have_cmd rc-update && rc-update del chronyd default >/dev/null 2>&1
-    elif have_cmd service; then
-        service chronyd stop >/dev/null 2>&1 && stopped=1
-    fi
-
-    if (( stopped )); then
-        log_ok "chronyd 已停止并取消开机自启。"
-    else
-        log_warn "未能确认 chronyd 已停止，请手动检查。"
-    fi
     module_end
 }
 
 # ============================================================
-# 5) 立即校时
+# 立即校时
 #
-# 只用系统里已经配置好的客户端，不自己编造 NTP 服务器地址 ——
-# 客户端已经知道自己该找谁（chrony.conf / timesyncd.conf），
-# 我们另报一个服务器反而可能是不通的地址。
+# systemd-timesyncd 没有一次性同步模式，只能重启它并等一段时间。
+# 这里如实说明，不假装能「立刻」完成。
 # ============================================================
 time_ntp_sync() {
     require_root
 
     module_begin "立即校时"
 
-    local unit='' how='' ok=0 before after
+    local ok=0 before after
 
-    unit="$(_time_ntp_unit || true)"
-
-    if have_cmd chronyc && have_cmd chronyd; then
-        how="chronyc makestep（chrony 立即步进）"
-    elif [[ "$unit" == "systemd-timesyncd" ]]; then
-        how="重启 systemd-timesyncd 触发同步"
+    if ! _time_have_systemd || ! _time_tsync_installed; then
+        ui_section "无可用的校时客户端"
+        log_warn "systemd-timesyncd 未安装。"
+        log_info "请先执行「开启自动校时」装上它，再回来用本功能。"
+        module_end
+        return 1
     fi
 
     ui_section "同步前"
     ui_kv "本地时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
     ui_kv "UTC 时间" "$(date -u '+%Y-%m-%d %H:%M:%S')"
-
-    if [[ -z "$how" ]]; then
-        ui_section "无可用的校时客户端"
-        ui_kv "chronyc" "$(have_cmd chronyc && echo 有 || echo 无)"
-        if [[ -n "$unit" ]]; then
-            ui_kv "校时服务" "$unit（不支持立即同步）"
-        else
-            ui_kv "校时服务" "未安装"
-        fi
-        log_warn "没有可以立即触发同步的客户端。"
-        log_info "请先执行「开启自动校时」装上校时服务，再回来用本功能。"
-        module_end
-        return 1
-    fi
+    ui_kv "已同步" "$(_time_td_get NTPSynchronized)"
 
     ui_section "将执行"
-    printf '  %s*%s %s\n' "$C_GREEN" "$C_RESET" "$how"
+    printf '  %s*%s 重启 systemd-timesyncd 触发同步\n' "$C_GREEN" "$C_RESET"
+    printf '  %s*%s 等待同步完成（最多 %s 秒）\n' "$C_GREEN" "$C_RESET" "$TIME_SYNC_WAIT"
 
     ui_section "不受影响"
-    printf '  %s时区、NTP 开关状态、软件包一律不动%s\n' "$C_DIM" "$C_RESET"
-    if [[ "$unit" == "systemd-timesyncd" ]]; then
-        printf '  %s注意: systemd-timesyncd 没有一次性同步模式，它按自己的节奏走，%s\n' \
-            "$C_DIM" "$C_RESET"
-        printf '  %s      这里只是重启它并等一段时间，不保证立刻完成。%s\n' "$C_DIM" "$C_RESET"
-    fi
+    printf '  %s时区、NTP 开关状态、配置文件、软件包一律不动%s\n' "$C_DIM" "$C_RESET"
+    printf '\n  %ssystemd-timesyncd 没有一次性同步模式，它按自己的节奏走，%s\n' \
+        "$C_DIM" "$C_RESET"
+    printf '  %s这里只是重启它并等一段时间，不保证立刻完成。%s\n' "$C_DIM" "$C_RESET"
 
     printf '\n'
     if ! confirm "确认立即校时?" y; then
@@ -5835,29 +5509,11 @@ time_ntp_sync() {
     module_begin "执行校时"
     before="$(date +%s)"
 
-    if have_cmd chronyc && have_cmd chronyd; then
-        # 输出里有它实际量到的偏移，这是判断「真同步了还是没连上」的证据。
-        # 先把输出收下来再判断退出码 —— 管道的退出码取的是最后一段
-        # （sed 恒为 0），直接 if cmd | sed 会把失败当成成功。
-        local out=''
-        if out="$(chronyc makestep 2>&1)"; then
-            ok=1
-        else
-            log_err "chronyc makestep 失败 —— 通常是 chronyd 没在跑。"
-        fi
-        [[ -n "$out" ]] && printf '%s\n' "$out" | sed 's/^/  /'
+    if systemctl restart systemd-timesyncd >/dev/null 2>&1; then
+        printf '  %s等待同步（最多 %s 秒）' "$C_DIM" "$TIME_SYNC_WAIT"
+        if _time_tsync_wait_sync; then ok=1; fi
     else
-        if systemctl restart systemd-timesyncd >/dev/null 2>&1; then
-            printf '  %s等待同步（最多 %s 秒）' "$C_DIM" "$TIME_SYNC_WAIT"
-            if _time_ntp_wait_sync; then
-                ok=1
-            else
-                log_warn "重启后 ${TIME_SYNC_WAIT} 秒内未见同步完成。"
-                log_info "可能是出站 UDP 123 被挡、网络不通，或首次同步还在进行。"
-            fi
-        else
-            log_err "重启 systemd-timesyncd 失败。"
-        fi
+        log_err "重启 systemd-timesyncd 失败。"
     fi
 
     after="$(date +%s)"
@@ -5865,21 +5521,18 @@ time_ntp_sync() {
     ui_section "同步后"
     ui_kv "本地时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
     ui_kv "UTC 时间" "$(date -u '+%Y-%m-%d %H:%M:%S')"
-    ui_kv "本次耗时" "$(( after - before )) 秒"
-    if _time_have_systemd; then
-        ui_kv "已同步" "$(_time_td_get NTPSynchronized)"
-    fi
-    _time_chrony_offset
+    ui_kv "本次耗时" "$((after - before)) 秒"
+    ui_kv "已同步" "$(_time_td_get NTPSynchronized)"
 
     printf '\n'
-    if (( ok )); then
+    if ((ok)); then
         log_ok "校时完成。"
     else
         log_warn "未确认同步成功，详见上面的说明。"
     fi
 
     module_end
-    (( ok )) && return 0
+    ((ok)) && return 0
     return 1
 }
 
@@ -5890,12 +5543,11 @@ menu_time() {
     local items=(
         "状态查看|时间 / 时区 / 校时服务状态，不做任何修改"
         "设置时区|常用列表或手动输入，改前预览确认"
-        "开启自动校时|启用 NTP，缺少客户端时提示并安装"
-        "关闭自动校时|停用 NTP 校时，不卸载软件包"
-        "设置 NTP 服务器|自定义校时服务器，写前先探测可达性"
-        "立即校时|用已配置的客户端强制同步一次"
+        "启用自动校时|固定 Cloudflare + Google，卸载冲突校时服务"
+        "关闭自动校时|停用 NTP，不卸载软件包"
+        "立即校时|重启校时服务并等待同步"
     )
-    local fns=(time_status time_set_tz time_ntp_on time_ntp_off time_ntp_server time_ntp_sync)
+    local fns=(time_status time_set_tz time_ntp_on time_ntp_off time_ntp_sync)
     run_submenu "时间与时区" items fns
 }
 
@@ -7750,819 +7402,6 @@ menu_resolved() {
 }
 
 register_module "resolved" "systemd-resolved" "menu_resolved" "启用 systemd-resolved"
-
-
-# ════════════════════════════════════════════════════════════
-#  ↓↓↓ 内联自 modules/09-timesyncd.sh
-# ════════════════════════════════════════════════════════════
-# ============================================================
-# 模块: systemd-timesyncd
-# id: timesyncd
-#
-# 把系统切换到 systemd-timesyncd 做时间同步。
-#
-# 三件事：
-#   1. 固定上游为 Cloudflare 与 Google 的 NTP 域名，只写域名
-#   2. 识别并卸载会抢 123 端口的校时服务（chrony / ntpd / ntpsec /
-#      openntpd / ntpdate），它们与 timesyncd 是同一角色的替代品
-#   3. 清掉本工具旧模块写过的 timesyncd drop-in，避免两份配置并存
-#
-# 安全模型与 07/08 一致：快照 → 看门狗 → 验证 → 卸载 → 复验 → 确认。
-# 但这里失败代价低得多：校时失败不影响现有网络与解析，系统时间也不会
-# 被改坏（timesyncd 只做缓慢调整，不会大步跳）。所以验证只要求
-# 「服务在跑 + NTP 开关为开 + 配置已生效」，首次同步能否完成只作提示，
-# 不因为它慢就回滚。
-# ============================================================
-
-TSYNC_MAIN_CONF="${TSYNC_MAIN_CONF:-/etc/systemd/timesyncd.conf}"
-TSYNC_DROPIN_DIR="${TSYNC_DROPIN_DIR:-/etc/systemd/timesyncd.conf.d}"
-TSYNC_OUR_DROPIN="${TSYNC_OUR_DROPIN:-$TSYNC_DROPIN_DIR/99-vansour.conf}"
-TSYNC_STATE_DIR="${TSYNC_STATE_DIR:-/run/vansour-timesyncd}"
-TSYNC_WATCHDOG_UNIT="${TSYNC_WATCHDOG_UNIT:-vansour-timesyncd-rollback}"
-TSYNC_WATCHDOG_DELAY="${TSYNC_WATCHDOG_DELAY:-120}"
-TSYNC_WAIT_SYNC="${TSYNC_WAIT_SYNC:-15}"
-
-# 固定上游：只写域名，不写 IP。域名由 timesyncd 自己解析，
-# 解析走的是系统当前 DNS，所以不需要在这里区分 IPv4 / IPv6。
-TSYNC_SERVERS=(time.cloudflare.com time.google.com)
-
-# 会与 timesyncd 抢 123 端口的校时服务。单元名 -> 各发行版的包名。
-TSYNC_CONFLICT_UNITS=(chrony chronyd ntpd ntpsec openntpd ntpdate)
-TSYNC_CONFLICT_PKGS_DEB=(chrony ntp ntpsec openntpd ntpdate)
-TSYNC_CONFLICT_PKGS_RHEL=(chrony ntp ntpsec openntpd ntpdate)
-
-# 卸载预览里出现这些就整体中止 —— 与校时无关，丢了会伤系统。
-TSYNC_PURGE_FORBIDDEN=(systemd openssh-server linux-image grub initramfs-tools)
-
-# ============================================================
-# 探测
-# ============================================================
-_tsync_have_systemd() {
-    [[ -d /run/systemd/system ]] && have_cmd systemctl && have_cmd timedatectl
-}
-
-_tsync_unit_installed() {
-    local u="$1" d
-    for d in /etc/systemd/system /run/systemd/system \
-             /usr/lib/systemd/system /lib/systemd/system; do
-        [[ -f "$d/$u.service" ]] && return 0
-    done
-    return 1
-}
-
-_tsync_installed() {
-    _tsync_unit_installed systemd-timesyncd
-}
-
-# 只查服务状态。timedatectl show 实测不会经 D-Bus 拉起服务
-# （与 resolvectl 不同），但 show-timesync 会，所以它只在服务已运行时用。
-_tsync_active() {
-    have_cmd systemctl || return 1
-    systemctl is-active --quiet systemd-timesyncd 2>/dev/null
-}
-
-# 取 timedatectl 属性，取不到返回非 0。
-# --value 是 systemd 230 之后才有的，老版本退回解析 Prop=值。
-_tsync_td_get() {
-    local prop="$1" out
-    _tsync_have_systemd || return 1
-    if out="$(timedatectl show -p "$prop" --value 2>/dev/null)"; then
-        printf '%s' "$out"
-        return 0
-    fi
-    out="$(timedatectl show -p "$prop" 2>/dev/null)" || return 1
-    printf '%s' "${out#*=}"
-}
-
-_tsync_ntp_enabled() {
-    [[ "$(_tsync_td_get NTP)" == "yes" ]]
-}
-
-# 当前在跟谁同步。服务没在跑就返回空 —— 调用 show-timesync 会触发
-# D-Bus 激活，把用户手动停掉的服务拉起来（06 模块里踩过）。
-_tsync_current_server() {
-    local srv=''
-    _tsync_active || return 0
-    have_cmd timeout || return 0
-    srv="$(timeout 3 timedatectl show-timesync --property=ServerName --value 2>/dev/null)" || return 0
-    printf '%s' "$srv"
-}
-
-# 本工具配置的服务器（不含主配置里的 NTP=）。
-_tsync_ours() {
-    [[ -r "$TSYNC_OUR_DROPIN" ]] || return 0
-    grep -E '^[[:space:]]*NTP=' "$TSYNC_OUR_DROPIN" 2>/dev/null \
-        | tail -n1 | cut -d= -f2-
-}
-
-# 123 端口上不是 timesyncd 自己的监听者。
-_tsync_port123_holders() {
-    have_cmd ss || return 0
-    ss -Hlnup 'sport = :123' 2>/dev/null \
-        | grep -v 'systemd-timesyn' \
-        | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^users:/) { print $i; break } }' \
-        | sed 's/users:(("//; s/".*//' \
-        | sort -u
-}
-
-# ============================================================
-# 冲突探测
-# ============================================================
-_tsync_conflict_units() {
-    local u
-    for u in "${TSYNC_CONFLICT_UNITS[@]}"; do
-        _tsync_unit_installed "$u" && printf '%s\n' "$u"
-    done
-}
-
-_tsync_pkg_installed() {
-    case "$DISTRO_FAMILY" in
-        debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed' ;;
-        rhel)   rpm -q "$1" >/dev/null 2>&1 ;;
-        *)      return 1 ;;
-    esac
-}
-
-_tsync_conflict_pkgs() {
-    local list_name=""
-    case "$DISTRO_FAMILY" in
-        debian) list_name="TSYNC_CONFLICT_PKGS_DEB" ;;
-        rhel)   list_name="TSYNC_CONFLICT_PKGS_RHEL" ;;
-        *)      return 0 ;;
-    esac
-    local -n _tp="$list_name"
-    local p
-    for p in "${_tp[@]}"; do
-        _tsync_pkg_installed "$p" && printf '%s\n' "$p"
-    done
-}
-
-# 卸载模拟。输出每行一个包名，与 07/08 的实现保持同一套解析。
-_tsync_remove_simulate() {
-    (($#)) || return 0
-    case "$DISTRO_FAMILY" in
-        debian)
-            DEBIAN_FRONTEND=noninteractive apt-get remove -s -- "$@" 2>/dev/null \
-                | awk '
-                    /^The following packages will be REMOVED:/ { s = 1; next }
-                    !s { next }
-                    /^[0-9]+ upgraded/ || /^$/ { exit }
-                    { for (i = 1; i <= NF; i++) print $i }
-                '
-            ;;
-        *) printf '%s\n' "$@" ;;
-    esac
-}
-
-_tsync_purge_guard() {
-    local removal="$1" line bad tok
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        for tok in $line; do
-            tok="${tok%%:*}"
-            for bad in "${TSYNC_PURGE_FORBIDDEN[@]}"; do
-                if [[ "$tok" == "$bad" || "$tok" == "$bad"-* ]]; then
-                    printf '%s' "$tok"
-                    return 1
-                fi
-            done
-        done
-    done <<<"$removal"
-    return 0
-}
-
-# ============================================================
-# 现场快照 / 回滚
-# ============================================================
-_tsync_snapshot() {
-    local dir="$TSYNC_STATE_DIR" u state
-
-    rm -rf "$dir"
-    mkdir -p "$dir" || return 1
-
-    # 主配置与 drop-in 目录下的全部文件。启用时两者都会被删掉换成本
-    # 工具的一份，所以回滚必须把这些原样放回 —— 包括别的工具写的 drop-in。
-    # 主配置与我们自己的目标文件必须无条件列入（即使还不存在）——
-    # 回滚要负责把它们删掉，只记「当时存在的文件」会漏掉我们新建的那份。
-    local -a victims=("$TSYNC_MAIN_CONF" "$TSYNC_OUR_DROPIN")
-    local f
-    shopt -s nullglob
-    for f in "$TSYNC_DROPIN_DIR"/*; do
-        [[ -f "$f" ]] || continue
-        [[ "$f" == "$TSYNC_OUR_DROPIN" ]] && continue
-        victims+=("$f")
-    done
-    shopt -u nullglob
-    files_snapshot "$dir/conf" "${victims[@]}" || return 1
-
-    # 服务与 NTP 开关的原始状态
-    state="$(systemctl is-enabled systemd-timesyncd 2>/dev/null || true)"
-    printf '%s\n' "${state:-disabled}" >"$dir/was_enabled"
-    if _tsync_active; then printf '1\n' >"$dir/was_active"; else printf '0\n' >"$dir/was_active"; fi
-    printf '%s\n' "$(_tsync_td_get NTP || echo unknown)" >"$dir/ntp_was_enabled"
-
-    # 冲突单元状态
-    : >"$dir/units"
-    for u in "${TSYNC_CONFLICT_UNITS[@]}"; do
-        state="$(systemctl is-enabled "$u.service" 2>/dev/null || true)"
-        printf '%s %s\n' "$u" "${state:-not-found}" >>"$dir/units"
-    done
-
-    _tsync_snapshot_pkgs >"$dir/packages"
-    return 0
-}
-
-# 要记的包 = 冲突包 + 模拟卸载会连带删掉的包，输出 pkg=version。
-_tsync_snapshot_pkgs() {
-    local pkgs=() names=() p
-    while IFS= read -r p; do
-        [[ -n "$p" ]] && pkgs+=("$p")
-    done < <(_tsync_conflict_pkgs)
-    ((${#pkgs[@]})) || return 0
-
-    while IFS= read -r p; do
-        [[ -n "$p" ]] && names+=("$p")
-    done < <(
-        printf '%s\n' "${pkgs[@]}"
-        _tsync_remove_simulate "${pkgs[@]}" \
-            | grep -v '^$' \
-            | grep -vxF -f <(printf '%s\n' "${pkgs[@]}")
-    )
-
-    local n
-    for n in "${names[@]}"; do
-        case "$DISTRO_FAMILY" in
-            debian)
-                p="$(dpkg-query -W -f='${Version}' "$n" 2>/dev/null)"
-                [[ -n "$p" ]] && printf '%s=%s\n' "$n" "$p"
-                ;;
-            rhel)
-                p="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$n" 2>/dev/null)"
-                [[ -n "$p" && "$p" != *"not installed"* ]] && printf '%s=%s\n' "$n" "$p"
-                ;;
-        esac
-    done
-}
-
-# 回滚。先恢复配置与 NTP 开关，再重装软件包并恢复单元状态 ——
-# 校时失败不致命，顺序上反倒应该优先让原管理器恢复工作。
-_tsync_rollback() {
-    local dir="$TSYNC_STATE_DIR"
-    local u state spec
-    local specs=() names=()
-
-    if [[ ! -d "$dir" ]]; then
-        log_warn "找不到现场快照 $dir，无法自动回滚。"
-        return 1
-    fi
-
-    log_info "正在回滚到迁移前的状态..."
-
-    # 1) 主配置与 drop-in 全部还原（原本没有的会被删掉）
-    files_restore "$dir/conf"
-
-    # 2) 重装软件包
-    while IFS= read -r spec; do
-        [[ -n "$spec" ]] || continue
-        specs+=("$spec")
-        names+=("${spec%%=*}")
-    done <"$dir/packages" 2>/dev/null
-    if ((${#specs[@]})); then
-        log_info "重新安装 ${#specs[@]} 个软件包..."
-        case "$DISTRO_FAMILY" in
-            debian)
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
-                    -- "${specs[@]}" >/dev/null 2>&1 \
-                    || log_warn "重装软件包失败，请手动执行: apt-get install ${names[*]}"
-                ;;
-            rhel)
-                dnf install -y -- "${names[@]}" >/dev/null 2>&1 \
-                    || log_warn "重装软件包失败，请手动执行: dnf install ${names[*]}"
-                ;;
-        esac
-    fi
-
-    # 3) 恢复冲突单元
-    while read -r u state; do
-        [[ -n "$u" ]] || continue
-        [[ "$state" == "not-found" ]] && continue
-        systemctl unmask "$u.service" >/dev/null 2>&1 || true
-        case "$state" in
-            enabled)
-                systemctl enable "$u.service" >/dev/null 2>&1 || true
-                systemctl start "$u.service" >/dev/null 2>&1 || true
-                ;;
-            masked) systemctl mask "$u.service" >/dev/null 2>&1 || true ;;
-            *)      systemctl disable "$u.service" >/dev/null 2>&1 || true ;;
-        esac
-    done <"$dir/units" 2>/dev/null
-
-    # 4) timesyncd 的服务状态与 NTP 开关
-    if [[ -f "$dir/was_enabled" ]]; then
-        case "$(cat "$dir/was_enabled")" in
-            enabled) systemctl enable systemd-timesyncd >/dev/null 2>&1 || true ;;
-            masked)  systemctl mask systemd-timesyncd >/dev/null 2>&1 || true ;;
-            *)       systemctl disable systemd-timesyncd >/dev/null 2>&1 || true ;;
-        esac
-    fi
-    if [[ -f "$dir/was_active" ]] && [[ "$(cat "$dir/was_active")" == "0" ]]; then
-        systemctl stop systemd-timesyncd >/dev/null 2>&1 || true
-    else
-        systemctl restart systemd-timesyncd >/dev/null 2>&1 || true
-    fi
-    if [[ -f "$dir/ntp_was_enabled" ]]; then
-        case "$(cat "$dir/ntp_was_enabled")" in
-            yes) timedatectl set-ntp true  >/dev/null 2>&1 || true ;;
-            no)  timedatectl set-ntp false >/dev/null 2>&1 || true ;;
-        esac
-    fi
-
-    rm -rf "$dir"
-    log_ok "回滚完成。"
-    return 0
-}
-
-# ============================================================
-# 看门狗（与 07/08 同一套做法）
-# ============================================================
-_tsync_watchdog_arm() {
-    local script="$TSYNC_STATE_DIR/rollback.sh"
-    mkdir -p "$TSYNC_STATE_DIR" || return 1
-
-    {
-        printf '#!/usr/bin/env bash\nset -uo pipefail\n'
-        declare -f have_cmd log_info log_warn log_ok log_err log_debug \
-                    _tsync_active _tsync_rollback _tsync_td_get \
-                    files_restore _ts _log_write _log_rotate
-        # 脚本带 set -u：每个被引用的变量都必须有确定的值，少一个就当场退出。
-        printf 'TSYNC_STATE_DIR=%q\n' "$TSYNC_STATE_DIR"
-        printf 'TSYNC_MAIN_CONF=%q\n' "$TSYNC_MAIN_CONF"
-        printf 'TSYNC_DROPIN_DIR=%q\n' "$TSYNC_DROPIN_DIR"
-        printf 'TSYNC_OUR_DROPIN=%q\n' "$TSYNC_OUR_DROPIN"
-        printf 'DISTRO_FAMILY=%q\n' "${DISTRO_FAMILY:-unknown}"
-        printf 'C_RESET=%q C_GREEN=%q C_YELLOW=%q C_BRED=%q C_CYAN=%q C_DIM=%q\n' \
-            "${C_RESET:-}" "${C_GREEN:-}" "${C_YELLOW:-}" "${C_BRED:-}" "${C_CYAN:-}" "${C_DIM:-}"
-        printf 'LOG_LEVEL=%q LOG_MAX_BYTES=%q LOG_FILE=%q\n' \
-            "${LOG_LEVEL:-info}" "${LOG_MAX_BYTES:-1048576}" "${LOG_FILE:-/var/log/linux-toolkit.log}"
-        printf '\n'
-        printf 'if [[ -e %q ]]; then\n' "$TSYNC_STATE_DIR/confirmed"
-        printf '  echo "已确认校时正常，跳过回滚"\n'
-        printf 'else\n'
-        printf '  echo "未在时限内确认，开始自动回滚"\n'
-        printf '  _tsync_rollback\n'
-        printf 'fi\n'
-        printf 'rm -rf %q\n' "$TSYNC_STATE_DIR"
-    } >"$script" || return 1
-    chmod +x "$script" || return 1
-
-    have_cmd systemctl || return 1
-    systemctl reset-failed "$TSYNC_WATCHDOG_UNIT.timer" "$TSYNC_WATCHDOG_UNIT.service" \
-        >/dev/null 2>&1 || true
-    systemd-run --unit="$TSYNC_WATCHDOG_UNIT" --on-active="$TSYNC_WATCHDOG_DELAY" \
-        --description="timesyncd 迁移看门狗（超时自动回滚）" \
-        /bin/bash "$script" >/dev/null 2>&1 || {
-        log_err "无法启动看门狗（systemd-run 失败）。"
-        return 1
-    }
-    log_ok "看门狗已启动：${TSYNC_WATCHDOG_DELAY} 秒内未确认则自动回滚。"
-    return 0
-}
-
-_tsync_watchdog_confirm() {
-    mkdir -p "$TSYNC_STATE_DIR" && : >"$TSYNC_STATE_DIR/confirmed" || return 1
-    systemctl stop "$TSYNC_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl stop "$TSYNC_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "$TSYNC_WATCHDOG_UNIT.timer" "$TSYNC_WATCHDOG_UNIT.service" \
-        >/dev/null 2>&1 || true
-    return 0
-}
-
-_tsync_watchdog_cleanup() {
-    systemctl stop "$TSYNC_WATCHDOG_UNIT.timer" >/dev/null 2>&1 || true
-    systemctl stop "$TSYNC_WATCHDOG_UNIT.service" >/dev/null 2>&1 || true
-    systemctl reset-failed "$TSYNC_WATCHDOG_UNIT.timer" "$TSYNC_WATCHDOG_UNIT.service" \
-        >/dev/null 2>&1 || true
-    rm -rf "$TSYNC_STATE_DIR"
-    return 0
-}
-
-# ============================================================
-# 写入 / 验证
-# ============================================================
-# 写 drop-in。空 NTP= 是必需的：NTP= 在 systemd 里是追加语义，
-# 不先清空的话主配置里原有的地址会并进来、被优先尝试。
-# FallbackNTP 留空，避免服务器都不通时退回编译进二进制的 pool.ntp.org，
-# 与「固定 Cloudflare + Google」相悖。
-_tsync_write_dropin() {
-    local tmp servers="$*"
-    mkdir -p "$TSYNC_DROPIN_DIR" || return 1
-    tmp="$(mktemp)" || return 1
-    {
-        printf '# 由 Linux 一键配置脚本生成，请勿手工编辑\n'
-        printf '# 生成方式: 「systemd-timesyncd → 启用 systemd-timesyncd」\n'
-        printf '[Time]\n'
-        printf 'NTP=\n'
-        printf 'NTP=%s\n' "$servers"
-        printf 'FallbackNTP=\n'
-    } >"$tmp" || { rm -f "$tmp"; return 1; }
-    install -m 0644 "$tmp" "$TSYNC_OUR_DROPIN" || { rm -f "$tmp"; return 1; }
-    rm -f "$tmp"
-    return 0
-}
-
-# 写完后验证。
-#   服务在跑、NTP 开关为开、drop-in 里确实是我们要的服务器。
-# 首次同步是否完成只作提示：它依赖出站 UDP 123，慢或不通都不代表
-# 配置失败，更不该因此回滚 —— 回滚反而会把用户的原管理器卸了又装。
-_tsync_verify() {
-    _tsync_active || { printf 'systemd-timesyncd 没有在运行'; return 1; }
-    _tsync_ntp_enabled || { printf 'NTP 自动校时开关未打开'; return 1; }
-
-    local s
-    for s in "${TSYNC_SERVERS[@]}"; do
-        grep -qF -- "$s" "$TSYNC_OUR_DROPIN" 2>/dev/null \
-            || { printf '%s 里没有 %s' "$TSYNC_OUR_DROPIN" "$s"; return 1; }
-    done
-    return 0
-}
-
-# 等首次同步，只用于展示结果。
-_tsync_wait_sync() {
-    local i
-    ((TSYNC_WAIT_SYNC > 0)) || return 1
-    for ((i = 0; i < TSYNC_WAIT_SYNC; i++)); do
-        [[ "$(_tsync_td_get NTPSynchronized)" == "yes" ]] && { printf '\n'; return 0; }
-        printf '.'
-        sleep 1
-    done
-    printf '\n'
-    return 1
-}
-
-# ============================================================
-# 界面
-# ============================================================
-timesyncd_status() {
-    ui_section "服务"
-    if _tsync_installed; then
-        if _tsync_active; then
-            ui_kv "systemd-timesyncd" "运行中"
-        else
-            ui_kv "systemd-timesyncd" "已安装，未运行"
-        fi
-    else
-        ui_kv "systemd-timesyncd" "未安装"
-    fi
-    if _tsync_have_systemd; then
-        ui_kv "开机自启" "$(systemctl is-enabled systemd-timesyncd 2>/dev/null || echo 未知)"
-        ui_kv "NTP 已启用" "$(_tsync_td_get NTP)"
-        ui_kv "已同步" "$(_tsync_td_get NTPSynchronized)"
-    else
-        ui_kv "systemd" "未运行"
-    fi
-
-    ui_section "上游（本工具配置）"
-    local ours
-    ours="$(_tsync_ours)"
-    if [[ -n "${ours// /}" ]]; then
-        ui_kv "服务器" "${ours}"
-    else
-        ui_kv "服务器" "本工具未配置（启用后写死 Cloudflare + Google）"
-    fi
-    local cur
-    cur="$(_tsync_current_server)"
-    [[ -n "$cur" ]] && ui_kv "正在使用" "$cur"
-
-    ui_section "当前时间"
-    ui_kv "本地时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
-
-    ui_section "冲突的校时服务"
-    local found=0 u holders
-    while IFS= read -r u; do
-        [[ -n "$u" ]] || continue
-        found=1
-        printf '  %s!%s %s（%s）\n' "$C_YELLOW" "$C_RESET" "$u" \
-            "$(systemctl is-active "$u.service" 2>/dev/null || echo unknown)"
-    done < <(_tsync_conflict_units)
-    holders="$(_tsync_port123_holders)"
-    if [[ -n "$holders" ]]; then
-        found=1
-        printf '  %s!%s 123 端口被占用: %s\n' "$C_YELLOW" "$C_RESET" "$(printf '%s' "$holders" | tr '\n' ' ')"
-    fi
-    ((found)) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
-
-    ui_section "启用时将被清空的配置"
-    local found_conf=0 f
-    if [[ -e "$TSYNC_MAIN_CONF" ]]; then
-        found_conf=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TSYNC_MAIN_CONF"
-    fi
-    shopt -s nullglob
-    for f in "$TSYNC_DROPIN_DIR"/*; do
-        [[ -f "$f" ]] || continue
-        found_conf=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
-    done
-    shopt -u nullglob
-    ((found_conf)) || printf '  %s无%s\n' "$C_DIM" "$C_RESET"
-
-    module_end
-}
-
-# ------------------------------------------------------------
-# 启用
-# ------------------------------------------------------------
-timesyncd_enable() {
-    require_root
-
-    if ! _tsync_have_systemd; then
-        module_begin "启用 systemd-timesyncd"
-        log_err "当前系统没有运行 systemd，无法使用 systemd-timesyncd。"
-        log_info "非 systemd 系统请用 chrony / openntpd 这类独立校时服务。"
-        module_end
-        return 1
-    fi
-
-    module_begin "启用 systemd-timesyncd"
-
-    # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启校时服务
-    if _tsync_active && _tsync_ntp_enabled && [[ -e "$TSYNC_OUR_DROPIN" ]] \
-       && [[ ! -e "$TSYNC_MAIN_CONF" ]] \
-       && [[ "$(_tsync_ours)" == "${TSYNC_SERVERS[*]}" ]]; then
-        log_info "systemd-timesyncd 已在运行，NTP 已启用，服务器已固定为 ${TSYNC_SERVERS[*]}。"
-        log_info "无需重复启用。"
-        module_end
-        return 0
-    fi
-
-    # ---- 冲突 ----
-    local units=() pkgs=() u
-    while IFS= read -r u; do [[ -n "$u" ]] && units+=("$u"); done < <(_tsync_conflict_units)
-    local p
-    while IFS= read -r p; do [[ -n "$p" ]] && pkgs+=("$p"); done < <(_tsync_conflict_pkgs)
-
-    local removal=''
-    if ((${#pkgs[@]})); then
-        removal="$(_tsync_remove_simulate "${pkgs[@]}")"
-        local bad
-        if ! bad="$(_tsync_purge_guard "$removal")"; then
-            log_err "卸载预览里包含关键包「$bad」，已中止，未做任何修改。"
-            printf '%s\n' "$removal" | sed 's/^/    /'
-            module_end
-            return 1
-        fi
-    fi
-
-    local holders
-    holders="$(_tsync_port123_holders)"
-    if [[ -n "$holders" ]]; then
-        log_warn "123 端口被这些程序占用: $(printf '%s' "$holders" | tr '\n' ' ')"
-    fi
-
-    # ---- 预览 ----
-    module_begin "启用 systemd-timesyncd · 确认"
-    ui_section "当前状态"
-    ui_kv "服务" "$(_tsync_active && echo 运行中 || echo 未运行)"
-    ui_kv "NTP 已启用" "$(_tsync_td_get NTP)"
-    ui_kv "已同步" "$(_tsync_td_get NTPSynchronized)"
-
-    ui_section "将写入的上游（固定）"
-    local s
-    for s in "${TSYNC_SERVERS[@]}"; do
-        printf '  %s%s%s\n' "$C_BCYAN" "$s" "$C_RESET"
-    done
-    ui_kv "文件" "$TSYNC_OUR_DROPIN"
-
-    ui_section "将删除的配置（全新部署）"
-    local found_conf=0 f
-    if [[ -e "$TSYNC_MAIN_CONF" ]]; then
-        found_conf=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$TSYNC_MAIN_CONF"
-    fi
-    shopt -s nullglob
-    for f in "$TSYNC_DROPIN_DIR"/*; do
-        [[ -f "$f" ]] || continue
-        found_conf=1
-        printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
-    done
-    shopt -u nullglob
-    ((found_conf)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
-    printf '  %s原有的服务器设置不会保留，全部换成下面这两台%s\n' "$C_DIM" "$C_RESET"
-
-    if ((${#units[@]})) || ((${#pkgs[@]})); then
-        ui_section "将停止并卸载的冲突服务"
-        for u in "${units[@]}"; do
-            printf '  %s-%s %s.service\n' "$C_RED" "$C_RESET" "$u"
-        done
-        if ((${#pkgs[@]})); then
-            printf '\n'
-            ui_section "将卸载的软件包（含连带依赖）"
-            printf '%s\n' "$removal" | sed 's/^/  /'
-        fi
-    fi
-
-    ui_section "将执行"
-    printf '  1. 写入固定服务器到 %s\n' "$TSYNC_OUR_DROPIN"
-    printf '  2. 启用并启动 systemd-timesyncd\n'
-    printf '  3. 打开 NTP 自动校时开关（timedatectl set-ntp true）\n'
-    printf '  4. 验证服务与开关，失败自动回滚\n'
-
-    ui_section "不会改动"
-    printf '  %s不修改时区、不修改系统时间、不动硬件时钟%s\n' "$C_DIM" "$C_RESET"
-    printf '  %s不卸载任何与校时无关的软件包%s\n' "$C_DIM" "$C_RESET"
-    printf '\n  %s首次同步需要出站 UDP 123；被挡时不影响配置生效。%s\n' \
-        "$C_DIM" "$C_RESET"
-
-    printf '\n'
-    if ! confirm "确认启用?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    # ---- 快照 + 看门狗 ----
-    module_begin "启用 systemd-timesyncd · 执行"
-    if ! _tsync_snapshot; then
-        log_err "无法保存现场快照，为安全起见不做任何修改。"
-        module_end
-        return 1
-    fi
-    log_ok "现场已保存到 $TSYNC_STATE_DIR"
-
-    if ! _tsync_watchdog_arm; then
-        log_err "无法启动自动回滚看门狗，为避免失联不做任何修改。"
-        _tsync_watchdog_cleanup
-        module_end
-        return 1
-    fi
-
-    # ---- 1. 安装（如果需要）----
-    if ! _tsync_installed; then
-        ui_section "安装 systemd-timesyncd"
-        pkg_refresh >/dev/null 2>&1 || true
-        case "$DISTRO_FAMILY" in
-            debian) pkg_install systemd-timesyncd || true ;;
-            rhel)   pkg_install systemd-timesyncd || true ;;
-            *)      log_warn "当前发行版不支持自动安装，请手动安装 systemd-timesyncd。" ;;
-        esac
-        if ! _tsync_installed; then
-            log_err "未找到 systemd-timesyncd 服务单元，无法继续，正在回滚..."
-            _tsync_watchdog_cleanup
-            _tsync_rollback
-            module_end
-            return 1
-        fi
-        log_ok "已安装 systemd-timesyncd"
-    fi
-
-    # ---- 2. 清空原有配置，再写我们那一份 ----
-    # 全新部署语义：主配置与 drop-in 目录下的所有文件都删掉，只留
-    # $TSYNC_OUR_DROPIN。留着主配置是没有意义的 —— NTP= 是追加语义，
-    # 主配置里的地址会并进来被优先尝试，等于「写死了又没写死」。
-    ui_section "清空并写入配置"
-    rm -f "$TSYNC_MAIN_CONF" 2>/dev/null || true
-    files_clear_dir "$TSYNC_DROPIN_DIR"
-    log_ok "已清空 $TSYNC_MAIN_CONF 与 $TSYNC_DROPIN_DIR"
-
-    if ! _tsync_write_dropin "${TSYNC_SERVERS[@]}"; then
-        log_err "写入 $TSYNC_OUR_DROPIN 失败，正在回滚..."
-        _tsync_watchdog_cleanup
-        _tsync_rollback
-        module_end
-        return 1
-    fi
-    log_ok "已写入服务器: ${TSYNC_SERVERS[*]}"
-
-    # ---- 3. 启动服务 + 打开 NTP ----
-    ui_section "启动服务"
-    systemctl enable systemd-timesyncd >/dev/null 2>&1 || true
-    # 用 enable + restart，不用 enable --now：包安装过程可能已把服务拉起，
-    # --now 对已在跑的服务不会重启，刚写的 drop-in 就加载不进去。
-    if ! systemctl restart systemd-timesyncd 2>/dev/null; then
-        log_err "启动 systemd-timesyncd 失败，正在回滚..."
-        _tsync_watchdog_cleanup
-        _tsync_rollback
-        module_end
-        return 1
-    fi
-
-    # timedated 会把「系统里有哪些校时服务」缓存起来，刚装好的包它不知道，
-    # 于是 set-ntp 直接返回 "NTP not supported"。重启 timedated 让它重扫。
-    if [[ "$(_tsync_td_get NTP)" != "yes" ]]; then
-        systemctl restart systemd-timedated >/dev/null 2>&1 || true
-    fi
-    if ! timedatectl set-ntp true 2>/dev/null; then
-        log_warn "timedatectl set-ntp 失败，改用直接启用服务..."
-        if ! systemctl enable --now systemd-timesyncd >/dev/null 2>&1; then
-            log_err "启用校时失败，正在回滚..."
-            _tsync_watchdog_cleanup
-            _tsync_rollback
-            module_end
-            return 1
-        fi
-    fi
-
-    # ---- 4. 验证 ----
-    ui_section "验证"
-    local i
-    for ((i = 0; i < 20; i++)); do
-        _tsync_ntp_enabled && break
-        sleep 0.5
-    done
-
-    local why=''
-    if ! why="$(_tsync_verify)"; then
-        log_err "验证未通过（$why），正在回滚..."
-        _tsync_watchdog_cleanup
-        _tsync_rollback
-        module_end
-        return 1
-    fi
-    log_ok "配置已生效，服务器固定为 ${TSYNC_SERVERS[*]}。"
-
-    printf '\n  %s等待首次同步（最多 %s 秒）' "$C_DIM" "$TSYNC_WAIT_SYNC"
-    if _tsync_wait_sync; then
-        log_ok "系统时钟已同步。"
-    else
-        log_warn "等待 ${TSYNC_WAIT_SYNC} 秒仍未同步，这不代表配置失败。"
-        log_info "常见原因: 出站 UDP 123 被挡、网络不通、或首次同步尚未完成。"
-    fi
-
-    # ---- 5. 卸载冲突服务 ----
-    if ((${#units[@]})) || ((${#pkgs[@]})); then
-        ui_section "移除冲突服务"
-        for u in "${units[@]}"; do
-            if systemctl stop "$u.service" >/dev/null 2>&1; then
-                log_ok "已停止 $u"
-            fi
-            systemctl disable "$u.service" >/dev/null 2>&1 || true
-        done
-        if ((${#pkgs[@]})); then
-            case "$DISTRO_FAMILY" in
-                debian)
-                    DEBIAN_FRONTEND=noninteractive apt-get remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
-                        || { log_err "卸载失败，正在回滚..."; _tsync_watchdog_cleanup; _tsync_rollback; module_end; return 1; }
-                    ;;
-                rhel)
-                    dnf remove -y -- "${pkgs[@]}" >/dev/null 2>&1 \
-                        || { log_err "卸载失败，正在回滚..."; _tsync_watchdog_cleanup; _tsync_rollback; module_end; return 1; }
-                    ;;
-                *)
-                    log_warn "当前发行版不支持自动卸载，请手动移除: ${pkgs[*]}"
-                    ;;
-            esac
-            log_ok "已卸载: ${pkgs[*]}"
-        fi
-
-        # 卸载可能把刚验证过的服务弄坏，必须再验一次
-        local post=''
-        if ! post="$(_tsync_verify)"; then
-            log_err "卸载冲突服务后验证失败（$post），正在回滚..."
-            _tsync_watchdog_cleanup
-            _tsync_rollback
-            module_end
-            return 1
-        fi
-        log_ok "卸载后复验通过。"
-    fi
-
-    # ---- 6. 确认 ----
-    ui_section "确认校时"
-    printf '\n'
-    log_warn "请确认: timedatectl（看 NTP service: active / System clock synchronized: yes）。"
-    log_warn "若 ${TSYNC_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚。"
-    printf '\n'
-    if confirm "校时是否正常？" y; then
-        _tsync_watchdog_confirm
-        _tsync_watchdog_cleanup
-        log_ok "已确认，看门狗已撤销。"
-    else
-        log_info "正在立即回滚（不等看门狗）..."
-        _tsync_watchdog_cleanup
-        _tsync_rollback
-        module_end
-        return 1
-    fi
-
-    ui_section "完成"
-    ui_kv "服务器" "${TSYNC_SERVERS[*]}"
-    ui_kv "配置" "$TSYNC_OUR_DROPIN"
-    ui_kv "NTP 已启用" "$(_tsync_td_get NTP)"
-    ui_kv "已同步" "$(_tsync_td_get NTPSynchronized)"
-    ui_kv "本地时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
-    module_end
-}
-
-menu_timesyncd() {
-    local items=(
-        "状态查看|服务 / NTP 开关 / 当前服务器 / 冲突校时服务"
-        "启用 systemd-timesyncd|固定 Cloudflare + Google，带自动回滚"
-    )
-    local fns=(timesyncd_status timesyncd_enable)
-    run_submenu "systemd-timesyncd" items fns
-}
-
-register_module "timesyncd" "systemd-timesyncd" "menu_timesyncd" "启用 systemd-timesyncd"
 
 
 # ════════════════════════════════════════════════════════════
