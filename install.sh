@@ -1907,6 +1907,21 @@ _netd_expect_export() {
     return 0
 }
 
+# 让 networkd 对受管链路重新下发一次配置。
+# networkctl reconfigure 必须带设备名（不带会报 Too few arguments）。
+# 这是幂等的：地址已在时不会重复添加，只是重新走一遍 state file。
+_netd_reconfigure() {
+    _netd_active || return 0
+    have_cmd networkctl || return 0
+
+    local dev
+    for dev in "${NETD_PLAN_DEVS[@]}"; do
+        [[ -n "$dev" ]] || continue
+        networkctl reconfigure "$dev" >/dev/null 2>&1 || true
+    done
+    return 0
+}
+
 # 比对当前状态与期望值。输出第一处不一致；全部一致返回 0。
 _netd_verify() {
     local dir="$NETD_STATE_DIR" dev e4 e6 eg4 eg6
@@ -2180,6 +2195,12 @@ netd_enable() {
             log_warn "停止 $u 失败（可能本来就没在跑）"
         fi
         systemctl disable "$u.service" >/dev/null 2>&1 || true
+
+        # ifupdown 的 stop 脚本会对网卡执行 ip addr flush。它一停，
+        # 地址就没了，而 networkd 认为配置早已应用、不会自动加回来。
+        # 必须每停一个就立刻让 networkd 重新下发一次，否则中间的
+        # 空窗期越长，SSH 掉线的风险越大。
+        _netd_reconfigure
     done
 
     if ((${#pkgs[@]})); then
@@ -2200,10 +2221,22 @@ netd_enable() {
         ((failed == 0)) && log_ok "已卸载: ${pkgs[*]}"
     fi
 
-    # 卸载动作本身也可能把刚验证过的链路弄坏（连带删依赖、触发 reload），
-    # 所以这里必须再验一次，而不是假定上一步的结果还成立。
-    local post=''
-    if ! post="$(_netd_verify)"; then
+    # ifupdown 的 stop 脚本会对网卡执行 ip addr flush，把地址清空；
+    # 而 networkd 认为配置早已应用过，不会自己把地址加回来。必须先让
+    # 它重新下发一次，否则复验必然看到「缺少地址」。
+    _netd_reconfigure
+
+    # 卸载软件包本身也可能顺带触发 flush 或删掉依赖，所以再验一次。
+    # 首次不通过就先 reconfigure 再重试 —— 不能只重试不动作，
+    # 那只会把同一个空结果重复读 15 次。
+    local post='' post_ok=0 n
+    for ((n = 0; n < 15; n++)); do
+        if post="$(_netd_verify)"; then post_ok=1; break; fi
+        ((n == 0)) && _netd_reconfigure
+        sleep 1
+    done
+
+    if ((!post_ok)); then
         log_err "卸载冲突服务后验证失败（$post），正在回滚..."
         _netd_rollback
         module_end
