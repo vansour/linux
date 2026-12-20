@@ -1,0 +1,25 @@
+[package]
+name = "linux-toolkit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Linux 一键配置脚本"
+
+[lib]
+name = "linux_toolkit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "linux-toolkit"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
