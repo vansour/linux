@@ -4945,6 +4945,31 @@ _time_tsync_wait_sync() {
     return 1
 }
 
+# 应用后的实际状态。不让用户自己去敲 timedatectl —— 结果直接打出来。
+_time_show_sync_result() {
+    ui_section "校时状态"
+    ui_kv "NTP 已启用" "$(_time_td_get NTP)"
+    ui_kv "已同步" "$(_time_td_get NTPSynchronized)"
+    local srv
+    srv="$(_time_tsync_current_server)"
+    ui_kv "正在使用" "${srv:-未连接}"
+
+    ui_section "本工具写入的配置"
+    if [[ -r "$TIME_TSYNC_OUR_DROPIN" ]]; then
+        local line
+        while IFS= read -r line; do
+            [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+            printf '  %s\n' "$line"
+        done <"$TIME_TSYNC_OUR_DROPIN"
+    else
+        printf '  %s文件不存在%s\n' "$C_DIM" "$C_RESET"
+    fi
+
+    ui_section "当前时间"
+    ui_kv "本地时间" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+    ui_kv "UTC 时间" "$(date -u '+%Y-%m-%d %H:%M:%S')"
+}
+
 # ============================================================
 # 界面
 # ============================================================
@@ -5207,9 +5232,10 @@ time_ntp_on() {
     fi
 
     # ---- 6. 确认 ----
+    _time_show_sync_result
     ui_section "确认校时"
     printf '\n'
-    log_warn "请确认: timedatectl（看 NTP service: active / System clock synchronized: yes）。"
+    log_warn "以上为应用后的实际状态，核对无误后确认。"
     log_warn "若 ${TIME_TSYNC_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚。"
     printf '\n'
     if confirm "校时是否正常？" y; then
@@ -5619,6 +5645,40 @@ _swap_show_table() {
             "$(_pad_right "$(_swap_human_kb "$size")" 10)" \
             "$(_pad_right "$(_swap_human_kb "$used")" 10)" "${prio:--}"
     done < /proc/swaps
+}
+
+# 应用后的实际状态。不再让用户自己去敲 free / zramctl —— 这里直接把
+# 结果打出来，用户看得到才知道该不该确认。
+_swap_show_result() {
+    ui_section "内存与 swap"
+    if have_cmd free; then
+        free -h | sed 's/^/  /'
+    else
+        awk '/^MemTotal:|^MemAvailable:|^SwapTotal:|^SwapFree:/ { printf "  %-16s %s kB\n", $1, $2 }' /proc/meminfo
+    fi
+
+    ui_section "zram 设备"
+    if have_cmd zramctl; then
+        local out
+        out="$(zramctl 2>/dev/null)"
+        if [[ -n "$out" ]]; then
+            printf '%s\n' "$out" | sed 's/^/  /'
+        else
+            printf '  %s没有活动的 zram 设备%s\n' "$C_DIM" "$C_RESET"
+        fi
+    else
+        printf '  %s未安装 zramctl%s\n' "$C_DIM" "$C_RESET"
+    fi
+
+    local zsize
+    if zsize="$(_swap_zram_sysfs /dev/zram0)"; then
+        ui_kv "zram0 容量" "$(_swap_human_mb "$zsize")"
+    fi
+
+    ui_kv "vm.swappiness" "$(sysctl -n vm.swappiness 2>/dev/null || echo 未知)"
+    local comp
+    comp="$(sed 's/.*\[\([^]]*\)\].*/\1/' /sys/block/zram0/comp_algorithm 2>/dev/null)"
+    [[ -n "$comp" ]] && ui_kv "压缩算法" "$comp"
 }
 
 # ------------------------------------------------------------
@@ -6142,9 +6202,10 @@ swap_zram_enable() {
     _swap_show_table
 
     # ---- 6. 确认 ----
+    _swap_show_result
     ui_section "确认"
     printf '\n'
-    log_warn "请确认: free -h / zramctl 输出正常。"
+    log_warn "以上为应用后的实际状态，核对无误后确认。"
     log_warn "若 ${SWAP_WATCHDOG_DELAY} 秒内没有回来确认，将自动回滚。"
     printf '\n'
     if confirm "swap 是否正常？" y; then
