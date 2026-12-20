@@ -19,7 +19,7 @@
 # ============================================================
 SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.conf}"
 SYSCTL_D="${SYSCTL_D:-/etc/sysctl.d}"
-NET_CONF="${NET_CONF:-$SYSCTL_D/99-vansour.conf}"
+NET_CONF="${NET_CONF:-$SYSCTL_D/99-vansour-network.conf}"
 
 _bbr_in_list() {
     local needle="$1"; shift
@@ -36,13 +36,23 @@ _net_list_conflicts() {
     # 其它模块的托管文件不在删除范围：Swap 模块把 vm.swappiness 写在这里，
     # 删掉它当前值不会变（内核不重载），但重启后设置就丢了，
     # 而 Swap 模块的状态页还会显示「未写入」。
-    local keep=("$NET_CONF" "${OTHER_SYSCTL_CONF:-/etc/sysctl.d/99-linux-toolkit-swap.conf}")
+    # 按 basename 比对而不是绝对路径：SYSCTL_D 被改指到别处时
+    # （chroot / 容器 / 测试），硬编码的 /etc/sysctl.d/... 匹配不上，
+    # 排除就静默失效了。
+    local keep_names=(
+        "${NET_CONF##*/}"
+        "${OTHER_SYSCTL_CONF:-99-vansour-swap.conf}"
+        # 旧版本的文件名，若还在也一并保留，交由 Swap 模块自己清理
+        "${OTHER_SYSCTL_CONF_LEGACY:-99-linux-toolkit-swap.conf}"
+    )
+    keep_names[1]="${keep_names[1]##*/}"
+    keep_names[2]="${keep_names[2]##*/}"
     local k skip
     shopt -s nullglob
     for f in "$SYSCTL_D"/*.conf; do
         skip=0
-        for k in "${keep[@]}"; do
-            [[ "$f" == "$k" ]] && { skip=1; break; }
+        for k in "${keep_names[@]}"; do
+            [[ "${f##*/}" == "$k" ]] && { skip=1; break; }
         done
         ((skip)) || printf '%s\n' "$f"
     done

@@ -19,7 +19,7 @@
 
 RESOLVED_CONF_FILE="${RESOLVED_CONF_FILE:-/etc/systemd/resolved.conf}"
 RESOLVED_DROPIN_DIR="${RESOLVED_DROPIN_DIR:-/etc/systemd/resolved.conf.d}"
-RESOLVED_OUR_DROPIN="${RESOLVED_OUR_DROPIN:-$RESOLVED_DROPIN_DIR/99-vansour.conf}"
+RESOLVED_OUR_DROPIN="${RESOLVED_OUR_DROPIN:-$RESOLVED_DROPIN_DIR/99-vansour-resolved.conf}"
 RESOLVED_STUB="${RESOLVED_STUB:-/run/systemd/resolve/stub-resolv.conf}"
 RESOLVED_STATE_DIR="${RESOLVED_STATE_DIR:-/run/vansour-resolved}"
 RESOLVED_WATCHDOG_UNIT="${RESOLVED_WATCHDOG_UNIT:-vansour-resolved-rollback}"

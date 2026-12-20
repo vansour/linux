@@ -1886,7 +1886,7 @@ register_module "tools" "常用工具" "menu_tools" "Docker / gh / nginx / 测�
 # ============================================================
 SYSCTL_CONF="${SYSCTL_CONF:-/etc/sysctl.conf}"
 SYSCTL_D="${SYSCTL_D:-/etc/sysctl.d}"
-NET_CONF="${NET_CONF:-$SYSCTL_D/99-vansour.conf}"
+NET_CONF="${NET_CONF:-$SYSCTL_D/99-vansour-network.conf}"
 
 _bbr_in_list() {
     local needle="$1"; shift
@@ -1903,13 +1903,23 @@ _net_list_conflicts() {
     # 其它模块的托管文件不在删除范围：Swap 模块把 vm.swappiness 写在这里，
     # 删掉它当前值不会变（内核不重载），但重启后设置就丢了，
     # 而 Swap 模块的状态页还会显示「未写入」。
-    local keep=("$NET_CONF" "${OTHER_SYSCTL_CONF:-/etc/sysctl.d/99-linux-toolkit-swap.conf}")
+    # 按 basename 比对而不是绝对路径：SYSCTL_D 被改指到别处时
+    # （chroot / 容器 / 测试），硬编码的 /etc/sysctl.d/... 匹配不上，
+    # 排除就静默失效了。
+    local keep_names=(
+        "${NET_CONF##*/}"
+        "${OTHER_SYSCTL_CONF:-99-vansour-swap.conf}"
+        # 旧版本的文件名，若还在也一并保留，交由 Swap 模块自己清理
+        "${OTHER_SYSCTL_CONF_LEGACY:-99-linux-toolkit-swap.conf}"
+    )
+    keep_names[1]="${keep_names[1]##*/}"
+    keep_names[2]="${keep_names[2]##*/}"
     local k skip
     shopt -s nullglob
     for f in "$SYSCTL_D"/*.conf; do
         skip=0
-        for k in "${keep[@]}"; do
-            [[ "$f" == "$k" ]] && { skip=1; break; }
+        for k in "${keep_names[@]}"; do
+            [[ "${f##*/}" == "$k" ]] && { skip=1; break; }
         done
         ((skip)) || printf '%s\n' "$f"
     done
@@ -2337,7 +2347,10 @@ SWAP_ZRAM_CONF_D="${SWAP_ZRAM_CONF_D:-/etc/systemd/zram-generator.conf.d}"
 SWAP_STATE_DIR="${SWAP_STATE_DIR:-/run/vansour-swap}"
 SWAP_WATCHDOG_UNIT="${SWAP_WATCHDOG_UNIT:-vansour-swap-rollback}"
 SWAP_WATCHDOG_DELAY="${SWAP_WATCHDOG_DELAY:-120}"
-SWAP_SYSCTL_CONF="${SWAP_SYSCTL_CONF:-/etc/sysctl.d/99-linux-toolkit-swap.conf}"
+SWAP_SYSCTL_CONF="${SWAP_SYSCTL_CONF:-/etc/sysctl.d/99-vansour-swap.conf}"
+# 旧版本写的同一个文件，启用时顺手清掉 —— 两份并存时后加载的那份赢，
+# 留着会让 swappiness 的实际取值取决于文件名排序。
+SWAP_SYSCTL_LEGACY="${SWAP_SYSCTL_LEGACY:-/etc/sysctl.d/99-linux-toolkit-swap.conf}"
 SWAP_SWAPPINESS="${SWAP_SWAPPINESS:-100}"
 SWAP_FSTAB="${SWAP_FSTAB:-/etc/fstab}"
 SWAP_FILE="${SWAP_FILE:-/swapfile}"
@@ -2558,7 +2571,7 @@ _swap_write_sysctl() {
 # ------------------------------------------------------------
 _swap_snapshot() {
     local dir="$SWAP_STATE_DIR"
-    local -a victims=("$SWAP_ZRAM_CONF" "$SWAP_SYSCTL_CONF")
+    local -a victims=("$SWAP_ZRAM_CONF" "$SWAP_SYSCTL_CONF" "$SWAP_SYSCTL_LEGACY")
     local f
 
     rm -rf "$dir"
@@ -2902,6 +2915,11 @@ swap_zram_enable() {
         printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
     done
     shopt -u nullglob
+    # 旧版本用它写 swappiness，与我们的新文件名并存会让取值取决于排序
+    if [[ -e "$SWAP_SYSCTL_LEGACY" ]]; then
+        found=1
+        printf '  %s-%s %s（旧版本文件）\n' "$C_RED" "$C_RESET" "$SWAP_SYSCTL_LEGACY"
+    fi
     ((found)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
 
     ui_section "将同时设置"
@@ -2985,6 +3003,14 @@ swap_zram_enable() {
         _swap_rollback
         module_end
         return 1
+    fi
+    # 旧版本的文件一并清掉，避免与新文件并存（快照里已备份，回滚会放回）
+    if [[ -e "$SWAP_SYSCTL_LEGACY" ]]; then
+        if rm -f "$SWAP_SYSCTL_LEGACY"; then
+            log_ok "已移除旧配置文件 $SWAP_SYSCTL_LEGACY"
+        else
+            log_warn "移除 $SWAP_SYSCTL_LEGACY 失败，请手动删除"
+        fi
     fi
     log_ok "已写入 $SWAP_SYSCTL_CONF"
 
@@ -3981,7 +4007,7 @@ time_set_tz() {
 # ============================================================
 TIME_TSYNC_MAIN_CONF="${TIME_TSYNC_MAIN_CONF:-/etc/systemd/timesyncd.conf}"
 TIME_TSYNC_DROPIN_DIR="${TIME_TSYNC_DROPIN_DIR:-/etc/systemd/timesyncd.conf.d}"
-TIME_TSYNC_OUR_DROPIN="${TIME_TSYNC_OUR_DROPIN:-$TIME_TSYNC_DROPIN_DIR/99-vansour.conf}"
+TIME_TSYNC_OUR_DROPIN="${TIME_TSYNC_OUR_DROPIN:-$TIME_TSYNC_DROPIN_DIR/99-vansour-timesyncd.conf}"
 TIME_TSYNC_STATE_DIR="${TIME_TSYNC_STATE_DIR:-/run/vansour-timesyncd}"
 TIME_TSYNC_WATCHDOG_UNIT="${TIME_TSYNC_WATCHDOG_UNIT:-vansour-timesyncd-rollback}"
 TIME_TSYNC_WATCHDOG_DELAY="${TIME_TSYNC_WATCHDOG_DELAY:-120}"
@@ -5437,7 +5463,7 @@ _netd_plan() {
         [[ -n "$dev" ]] || continue
         NETD_PLAN_DEVS+=("$dev")
         NETD_PLAN_MODES+=("$(_netd_dhcp_mode "$dev")")
-        NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/50-vansour-$dev.network")
+        NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/99-vansour-networkd-$dev.network")
     done < <(_netd_phys_links)
     return 0
 }
@@ -5779,7 +5805,7 @@ register_module "networkd" "networkd" "menu_networkd" "启用 systemd-networkd"
 
 RESOLVED_CONF_FILE="${RESOLVED_CONF_FILE:-/etc/systemd/resolved.conf}"
 RESOLVED_DROPIN_DIR="${RESOLVED_DROPIN_DIR:-/etc/systemd/resolved.conf.d}"
-RESOLVED_OUR_DROPIN="${RESOLVED_OUR_DROPIN:-$RESOLVED_DROPIN_DIR/99-vansour.conf}"
+RESOLVED_OUR_DROPIN="${RESOLVED_OUR_DROPIN:-$RESOLVED_DROPIN_DIR/99-vansour-resolved.conf}"
 RESOLVED_STUB="${RESOLVED_STUB:-/run/systemd/resolve/stub-resolv.conf}"
 RESOLVED_STATE_DIR="${RESOLVED_STATE_DIR:-/run/vansour-resolved}"
 RESOLVED_WATCHDOG_UNIT="${RESOLVED_WATCHDOG_UNIT:-vansour-resolved-rollback}"

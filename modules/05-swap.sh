@@ -28,7 +28,10 @@ SWAP_ZRAM_CONF_D="${SWAP_ZRAM_CONF_D:-/etc/systemd/zram-generator.conf.d}"
 SWAP_STATE_DIR="${SWAP_STATE_DIR:-/run/vansour-swap}"
 SWAP_WATCHDOG_UNIT="${SWAP_WATCHDOG_UNIT:-vansour-swap-rollback}"
 SWAP_WATCHDOG_DELAY="${SWAP_WATCHDOG_DELAY:-120}"
-SWAP_SYSCTL_CONF="${SWAP_SYSCTL_CONF:-/etc/sysctl.d/99-linux-toolkit-swap.conf}"
+SWAP_SYSCTL_CONF="${SWAP_SYSCTL_CONF:-/etc/sysctl.d/99-vansour-swap.conf}"
+# 旧版本写的同一个文件，启用时顺手清掉 —— 两份并存时后加载的那份赢，
+# 留着会让 swappiness 的实际取值取决于文件名排序。
+SWAP_SYSCTL_LEGACY="${SWAP_SYSCTL_LEGACY:-/etc/sysctl.d/99-linux-toolkit-swap.conf}"
 SWAP_SWAPPINESS="${SWAP_SWAPPINESS:-100}"
 SWAP_FSTAB="${SWAP_FSTAB:-/etc/fstab}"
 SWAP_FILE="${SWAP_FILE:-/swapfile}"
@@ -249,7 +252,7 @@ _swap_write_sysctl() {
 # ------------------------------------------------------------
 _swap_snapshot() {
     local dir="$SWAP_STATE_DIR"
-    local -a victims=("$SWAP_ZRAM_CONF" "$SWAP_SYSCTL_CONF")
+    local -a victims=("$SWAP_ZRAM_CONF" "$SWAP_SYSCTL_CONF" "$SWAP_SYSCTL_LEGACY")
     local f
 
     rm -rf "$dir"
@@ -593,6 +596,11 @@ swap_zram_enable() {
         printf '  %s-%s %s\n' "$C_RED" "$C_RESET" "$f"
     done
     shopt -u nullglob
+    # 旧版本用它写 swappiness，与我们的新文件名并存会让取值取决于排序
+    if [[ -e "$SWAP_SYSCTL_LEGACY" ]]; then
+        found=1
+        printf '  %s-%s %s（旧版本文件）\n' "$C_RED" "$C_RESET" "$SWAP_SYSCTL_LEGACY"
+    fi
     ((found)) || printf '  %s(无)%s\n' "$C_DIM" "$C_RESET"
 
     ui_section "将同时设置"
@@ -676,6 +684,14 @@ swap_zram_enable() {
         _swap_rollback
         module_end
         return 1
+    fi
+    # 旧版本的文件一并清掉，避免与新文件并存（快照里已备份，回滚会放回）
+    if [[ -e "$SWAP_SYSCTL_LEGACY" ]]; then
+        if rm -f "$SWAP_SYSCTL_LEGACY"; then
+            log_ok "已移除旧配置文件 $SWAP_SYSCTL_LEGACY"
+        else
+            log_warn "移除 $SWAP_SYSCTL_LEGACY 失败，请手动删除"
+        fi
     fi
     log_ok "已写入 $SWAP_SYSCTL_CONF"
 

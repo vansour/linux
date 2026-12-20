@@ -603,7 +603,7 @@ _netd_plan() {
         [[ -n "$dev" ]] || continue
         NETD_PLAN_DEVS+=("$dev")
         NETD_PLAN_MODES+=("$(_netd_dhcp_mode "$dev")")
-        NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/50-vansour-$dev.network")
+        NETD_PLAN_FILES+=("$NETD_NETWORK_DIR/99-vansour-networkd-$dev.network")
     done < <(_netd_phys_links)
     return 0
 }

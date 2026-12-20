@@ -915,7 +915,7 @@ time_set_tz() {
 # ============================================================
 TIME_TSYNC_MAIN_CONF="${TIME_TSYNC_MAIN_CONF:-/etc/systemd/timesyncd.conf}"
 TIME_TSYNC_DROPIN_DIR="${TIME_TSYNC_DROPIN_DIR:-/etc/systemd/timesyncd.conf.d}"
-TIME_TSYNC_OUR_DROPIN="${TIME_TSYNC_OUR_DROPIN:-$TIME_TSYNC_DROPIN_DIR/99-vansour.conf}"
+TIME_TSYNC_OUR_DROPIN="${TIME_TSYNC_OUR_DROPIN:-$TIME_TSYNC_DROPIN_DIR/99-vansour-timesyncd.conf}"
 TIME_TSYNC_STATE_DIR="${TIME_TSYNC_STATE_DIR:-/run/vansour-timesyncd}"
 TIME_TSYNC_WATCHDOG_UNIT="${TIME_TSYNC_WATCHDOG_UNIT:-vansour-timesyncd-rollback}"
 TIME_TSYNC_WATCHDOG_DELAY="${TIME_TSYNC_WATCHDOG_DELAY:-120}"
