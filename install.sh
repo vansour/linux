@@ -1900,10 +1900,18 @@ _bbr_in_list() {
 # 删掉只会让 dpkg 报文件缺失，所以不在范围内。
 _net_list_conflicts() {
     local f
+    # 其它模块的托管文件不在删除范围：Swap 模块把 vm.swappiness 写在这里，
+    # 删掉它当前值不会变（内核不重载），但重启后设置就丢了，
+    # 而 Swap 模块的状态页还会显示「未写入」。
+    local keep=("$NET_CONF" "${OTHER_SYSCTL_CONF:-/etc/sysctl.d/99-linux-toolkit-swap.conf}")
+    local k skip
     shopt -s nullglob
     for f in "$SYSCTL_D"/*.conf; do
-        [[ "$f" == "$NET_CONF" ]] && continue
-        printf '%s\n' "$f"
+        skip=0
+        for k in "${keep[@]}"; do
+            [[ "$f" == "$k" ]] && { skip=1; break; }
+        done
+        ((skip)) || printf '%s\n' "$f"
     done
     shopt -u nullglob
 }
@@ -4979,24 +4987,6 @@ _netd_extra_routes() {
         | sed 's/[[:space:]]*$//'
 }
 
-# 当前生效的上游 DNS。
-# 有 systemd-resolved 时 resolv.conf 里只有 127.0.0.53 这个 stub，
-# 直接读它会把自己的回环地址写进配置文件 —— 必须问 resolvectl 要真实上游。
-_netd_dns() {
-    local dev="$1" out=''
-    if have_cmd resolvectl && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
-        out="$(resolvectl dns "$dev" 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//')"
-        [[ -n "${out// /}" ]] || out="$(resolvectl dns 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//')"
-        # Global 行没有链路前缀，形如 "Global: 1.1.1.1 8.8.8.8"
-        out="$(printf '%s\n' "$out" | tr ' ' '\n' | grep -E '^[0-9a-fA-F:.]+$')"
-    fi
-    local resolv="${RESOLV_CONF:-/etc/resolv.conf}"
-    if [[ -z "$out" && -r "$resolv" ]]; then
-        out="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ { print $2 }' "$resolv" 2>/dev/null)"
-    fi
-    printf '%s\n' "$out" | grep -vE '^127\.|^::1$' | awk '!seen[$0]++'
-}
-
 # ------------------------------------------------------------
 # 判断某条链路当前是 DHCP 还是静态
 #
@@ -5062,8 +5052,8 @@ _netd_managed_file() {
 #   $5 网关  $6 DNS  $7 额外路由  $8 MTU
 # ------------------------------------------------------------
 _netd_render() {
-    local dev="$1" mode="$2" v4="$3" v6="$4" gws="$5" dns="$6" routes="$7" mtu="$8"
-    local a g d r m
+    local dev="$1" mode="$2" v4="$3" v6="$4" gws="$5" routes="$6" mtu="$7"
+    local a g r m d accept_ra=0
 
     printf '# 由 Linux 一键配置脚本生成（启用 systemd-networkd）\n'
     printf '# 迁移前状态：%s\n\n' "$([[ "$mode" == dhcp ]] && echo 'DHCP' || echo '静态地址')"
@@ -5072,9 +5062,14 @@ _netd_render() {
 
     if [[ "$mode" == "dhcp" ]]; then
         printf 'DHCP=ipv4\n'
-        # 原本有全局 IPv6 地址就保留 RA，否则不主动引入 IPv6
+        # 不采用 DHCP 服务器下发的 DNS：它是链路级设置，会盖掉
+        # systemd-resolved 模块写的全局上游。DNS 统一归那个模块管。
+        printf 'UseDNS=no\n'
+        # 原本有全局 IPv6 地址就保留 RA，否则不主动引入 IPv6。
+        # RA 下发的 DNS 同样是链路级设置，一并关掉，理由同 UseDNS=no。
         if [[ -n "${v6// /}" ]]; then
             printf 'IPv6AcceptRA=yes\n'
+            accept_ra=1
         else
             printf 'IPv6AcceptRA=no\n'
         fi
@@ -5085,9 +5080,10 @@ _netd_render() {
         for g in $gws; do
             printf 'Gateway=%s\n' "$g"
         done
-        for d in $dns; do
-            printf 'DNS=%s\n' "$d"
-        done
+        # 不写 DNS=：.network 里的 DNS 是链路级设置，优先级高于
+        # resolved.conf.d 里的全局设置。写了它，后跑的 systemd-resolved
+        # 模块就覆盖不掉这里的上游，两台模块都能决定 DNS、且以本文件为准。
+        # DNS 统一归 systemd-resolved 模块管。
         printf 'DHCP=no\n'
         # 静态就是静态：关掉 RA，免得路由器再塞进来一个当前不存在的地址
         printf 'IPv6AcceptRA=no\n'
@@ -5119,6 +5115,12 @@ _netd_render() {
             [[ -n "$dest" && -n "$gw" ]] || continue
             printf '\n[Route]\nDestination=%s\nGateway=%s\n' "$dest" "$gw"
         done <<<"$routes"
+    fi
+
+    # 段必须放在最后：KeepConfiguration= 属于 [Network]，写在段后会被
+    # 归到新段里，静默失效。
+    if ((accept_ra)); then
+        printf '\n[IPv6AcceptRA]\nUseDNS=no\n'
     fi
 }
 
@@ -5437,27 +5439,26 @@ _netd_watchdog_cleanup() {
 _netd_expect_export() {
     local dir="$NETD_STATE_DIR"
     : >"$dir/expect"
-    local dev v4 v6 gw4 gw6 dns
+    local dev v4 v6 gw4 gw6
     while IFS= read -r dev; do
         [[ -n "$dev" ]] || continue
         v4="$(_netd_addrs4 "$dev" | tr '\n' ' ')"
         v6="$(_netd_addrs6 "$dev" | tr '\n' ' ')"
         gw4="$(_netd_gateways 4 "$dev" | tr '\n' ' ')"
         gw6="$(_netd_gateways 6 "$dev" | tr '\n' ' ')"
-        dns="$(_netd_dns "$dev" | tr '\n' ' ')"
-        printf '%s|%s|%s|%s|%s|%s\n' "$dev" "${v4% }" "${v6% }" "${gw4% }" "${gw6% }" "${dns% }" >>"$dir/expect"
+        printf '%s|%s|%s|%s|%s\n' "$dev" "${v4% }" "${v6% }" "${gw4% }" "${gw6% }" >>"$dir/expect"
     done < <(_netd_phys_links)
     return 0
 }
 
 # 比对当前状态与期望值。输出第一处不一致；全部一致返回 0。
 _netd_verify() {
-    local dir="$NETD_STATE_DIR" dev e4 e6 eg4 eg6 ed
+    local dir="$NETD_STATE_DIR" dev e4 e6 eg4 eg6
     local a
 
     _netd_active || { printf 'systemd-networkd 没有在运行'; return 1; }
 
-    while IFS='|' read -r dev e4 e6 eg4 eg6 ed; do
+    while IFS='|' read -r dev e4 e6 eg4 eg6; do
         [[ -n "$dev" ]] || continue
         # 地址必须一个不少
         for a in $e4 $e6; do
@@ -5790,7 +5791,6 @@ _netd_write_file() {
         "$(_netd_addrs4 "$dev" | tr '\n' ' ')" \
         "$(_netd_addrs6 "$dev" | tr '\n' ' ')" \
         "$(_netd_gateways 4 "$dev" | tr '\n' ' ')$(_netd_gateways 6 "$dev" | tr '\n' ' ')" \
-        "$(_netd_dns "$dev" | tr '\n' ' ')" \
         "$(_netd_extra_routes 4 "$dev" | tr '\n' ' ')" \
         "$(_netd_mtu "$dev")" >"$tmp" || { rm -f "$tmp"; return 1; }
     install -m 0644 "$tmp" "$file" || { rm -f "$tmp"; return 1; }

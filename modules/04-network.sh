@@ -33,10 +33,18 @@ _bbr_in_list() {
 # 删掉只会让 dpkg 报文件缺失，所以不在范围内。
 _net_list_conflicts() {
     local f
+    # 其它模块的托管文件不在删除范围：Swap 模块把 vm.swappiness 写在这里，
+    # 删掉它当前值不会变（内核不重载），但重启后设置就丢了，
+    # 而 Swap 模块的状态页还会显示「未写入」。
+    local keep=("$NET_CONF" "${OTHER_SYSCTL_CONF:-/etc/sysctl.d/99-linux-toolkit-swap.conf}")
+    local k skip
     shopt -s nullglob
     for f in "$SYSCTL_D"/*.conf; do
-        [[ "$f" == "$NET_CONF" ]] && continue
-        printf '%s\n' "$f"
+        skip=0
+        for k in "${keep[@]}"; do
+            [[ "$f" == "$k" ]] && { skip=1; break; }
+        done
+        ((skip)) || printf '%s\n' "$f"
     done
     shopt -u nullglob
 }
