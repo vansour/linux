@@ -1869,678 +1869,10 @@ register_module "tools" "常用工具" "menu_tools" "Docker / gh / nginx / 测�
 # ============================================================
 # 模块: 网络设置
 # id: network
-# ============================================================
-
-# ------------------------------------------------------------
-# DNS 服务商（主 + 备用）
-# 三家国内两家国外，每个都配了同厂备用地址 —— 只写一个
-# nameserver 等于单点故障，主挂了就整体不可用。
-# ------------------------------------------------------------
-DNS_NAMES=(
-    "Cloudflare"
-    "Google"
-    "DNSPod 腾讯"
-    "AliDNS 阿里"
-)
-DNS_IPS=(
-    "1.1.1.1 1.0.0.1"
-    "8.8.8.8 8.8.4.4"
-    "119.29.29.29 119.28.28.28"
-    "223.5.5.5 223.6.6.6"
-)
-DNS_NOTES=(
-    "境外 · 隐私优先"
-    "境外 · 老牌稳定"
-    "境内 · 腾讯"
-    "境内 · 阿里"
-)
-
-RESOLV_CONF="${RESOLV_CONF:-/etc/resolv.conf}"
-# 普通 DNS 与 DoT 共用同一个 drop-in：两者都在配置 systemd-resolved，
-# 拆成两个文件的话，切回普通 DNS 时旧的 DoT 文件还在，DNSOverTLS=yes
-# 会继续生效 —— 以为关了其实没关。
-RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/99-linux-toolkit.conf"
-DNS_PROBE_NAME="${DNS_PROBE_NAME:-example.com}"
-
-# ============================================================
-# 探测
-# ============================================================
-
-# 直接问指定 DNS 服务器能否解析
-#   0 = 可用   1 = 不可用   2 = 系统上没有查询工具，无法判断
 #
-# 这里对 nslookup 同时看退出码和输出文本：nslookup 有 bind / busybox 等多个
-# 实现，退出码语义不完全一致，而失败信息（timed out / SERVFAIL 等）一定会
-# 出现在输出里。以输出为准更稳，不依赖某个实现的具体返回码。
-_dns_probe_server() {
-    local server="$1" out rc
-
-    if have_cmd dig; then
-        # dig +short 成功时直接打印解析结果，失败时为空
-        out="$(dig +short +time=3 +tries=1 "@$server" "$DNS_PROBE_NAME" A 2>&1)" && rc=0 || rc=$?
-        (( rc == 0 )) && [[ -n "$out" ]] && return 0
-        return 1
-    fi
-
-    if have_cmd host; then
-        out="$(host -W 3 "$DNS_PROBE_NAME" "$server" 2>&1)" && rc=0 || rc=$?
-        (( rc == 0 )) && printf '%s' "$out" | grep -q 'has address' && return 0
-        return 1
-    fi
-
-    if have_cmd nslookup; then
-        out="$(nslookup "$DNS_PROBE_NAME" "$server" 2>&1)"
-    elif have_cmd busybox; then
-        out="$(busybox nslookup "$DNS_PROBE_NAME" "$server" 2>&1)"
-    else
-        return 2
-    fi
-
-    if printf '%s' "$out" | grep -qiE 'timed out|no servers could be reached|SERVFAIL|REFUSED|NXDOMAIN|can.t find'; then
-        return 1
-    fi
-    printf '%s' "$out" | grep -q 'Non-authoritative answer' && return 0
-    return 1
-}
-
-# 系统解析器（走 /etc/resolv.conf 那条链路）能否解析
-_dns_probe_system() {
-    getent hosts "$DNS_PROBE_NAME" >/dev/null 2>&1
-}
-
-# ------------------------------------------------------------
-# 判断谁在管 DNS 解析
-#
-# 关键不是「装了哪个软件」，而是「/etc/resolv.conf 实际指向什么」——
-# 那才是解析器真正读的东西。
-#   resolved   → 指向 systemd-resolved 的 stub，得配 resolved
-#   resolvconf → 指向 resolvconf 的运行时文件，直接写会被覆盖
-#   direct     → 普通文件，自己就是权威，直接写
-# ------------------------------------------------------------
-_dns_mechanism() {
-    if [[ -L "$RESOLV_CONF" ]]; then
-        local target
-        target="$(readlink -f "$RESOLV_CONF" 2>/dev/null || true)"
-        case "$target" in
-            */systemd/resolve/*) printf 'resolved'; return ;;
-            */resolvconf/*)      printf 'resolvconf'; return ;;
-        esac
-    fi
-    printf 'direct'
-}
-
-_dns_mechanism_label() {
-    case "$1" in
-        resolved)   printf 'systemd-resolved（写 drop-in 配置）' ;;
-        resolvconf) printf 'resolvconf（通过 resolvconf 命令）' ;;
-        *)          printf '直接写 %s' "$RESOLV_CONF" ;;
-    esac
-}
-
-# 当前生效的 nameserver，用于预览和回滚
-_dns_current() {
-    grep -E '^\s*nameserver\s+' "$RESOLV_CONF" 2>/dev/null | awk '{print $2}' | tr '\n' ' '
-}
-
+# 只管内核网络参数（BBR / 队列规则 / 缓冲区 / 并发）。
+# DNS 与 /etc/resolv.conf 归 systemd-resolved 模块，两者不重叠。
 # ============================================================
-# 应用 / 回滚
-# ============================================================
-
-# 把配置写进去。$1 = 机制，$2 = "ip ip"
-_dns_apply() {
-    local mech="$1" ips="$2" ip
-
-    case "$mech" in
-        resolved)
-            mkdir -p "$(dirname "$RESOLVED_DROPIN")"
-            {
-                printf '# 由 Linux 一键配置脚本生成\n'
-                printf '[Resolve]\n'
-                printf 'DNS=%s\n' "$ips"
-            } >"$RESOLVED_DROPIN" || return 1
-
-            if have_cmd systemctl; then
-                systemctl restart systemd-resolved 2>/dev/null || {
-                    log_err "重启 systemd-resolved 失败"
-                    return 1
-                }
-                # 给它一点时间把 stub 配置铺开
-                local i
-                for (( i=0; i<10; i++ )); do
-                    _dns_probe_system && break
-                    sleep 0.3
-                done
-            fi
-            ;;
-
-        resolvconf)
-            # 走 resolvconf 注册，直接写 /etc/resolv.conf 会被它覆盖
-            local records=''
-            for ip in $ips; do
-                records+="nameserver $ip"$'\n'
-            done
-            if have_cmd resolvconf; then
-                printf '%s' "$records" | resolvconf -a "linux-toolkit" 2>/dev/null || return 1
-            else
-                log_err "resolv.conf 由 resolvconf 管理，但找不到 resolvconf 命令"
-                return 1
-            fi
-            ;;
-
-        *)
-            # 先解析符号链接，避免把链接本身覆盖掉
-            local real="$RESOLV_CONF"
-            [[ -L "$RESOLV_CONF" ]] && real="$(readlink -f "$RESOLV_CONF")"
-            {
-                printf '# 由 Linux 一键配置脚本生成\n'
-                for ip in $ips; do
-                    printf 'nameserver %s\n' "$ip"
-                done
-            } >"$real" || return 1
-            ;;
-    esac
-    return 0
-}
-
-# 回滚。调用前先用 _dns_snapshot 存过现场
-_dns_rollback() {
-    local mech="$1"
-
-    case "$mech" in
-        resolved)
-            if [[ -n "${DNS_SNAP_DROPIN_EXISTED:-}" ]]; then
-                printf '%s' "${DNS_SNAP_DROPIN_CONTENT:-}" >"$RESOLVED_DROPIN"
-            else
-                rm -f "$RESOLVED_DROPIN"
-            fi
-            if have_cmd systemctl; then
-                systemctl restart systemd-resolved 2>/dev/null || true
-            fi
-            ;;
-
-        resolvconf)
-            if have_cmd resolvconf; then
-                resolvconf -d "linux-toolkit" 2>/dev/null || true
-            fi
-            ;;
-
-        *)
-            local real="$RESOLV_CONF"
-            [[ -L "$RESOLV_CONF" ]] && real="$(readlink -f "$RESOLV_CONF")"
-            printf '%s' "${DNS_SNAP_RESOLV:-}" >"$real" 2>/dev/null
-            ;;
-    esac
-}
-
-# $(cat) 会吃掉结尾换行，用哨兵字符保住原样，还原前再摘掉
-# 记录现场（存内存，不落备份文件）
-_dns_snapshot() {
-    local mech="$1"
-    if [[ -e "$RESOLVED_DROPIN" ]]; then
-        DNS_SNAP_DROPIN_EXISTED=1
-        DNS_SNAP_DROPIN_CONTENT="$(cat "$RESOLVED_DROPIN" 2>/dev/null; printf x)"
-        DNS_SNAP_DROPIN_CONTENT="${DNS_SNAP_DROPIN_CONTENT%x}"
-    else
-        DNS_SNAP_DROPIN_EXISTED=''
-        DNS_SNAP_DROPIN_CONTENT=''
-    fi
-    DNS_SNAP_RESOLV="$(cat "$RESOLV_CONF" 2>/dev/null || true; printf x)"
-    DNS_SNAP_RESOLV="${DNS_SNAP_RESOLV%x}"
-}
-
-# ============================================================
-# 主流程
-# ============================================================
-net_dns() {
-    require_root
-
-    local mech
-    mech="$(_dns_mechanism)"
-
-    local items=() i
-    for (( i=0; i<${#DNS_NAMES[@]}; i++ )); do
-        items+=("${DNS_NAMES[i]}|${DNS_NOTES[i]}")
-    done
-
-    module_begin "DNS 设置"
-    ui_kv "管理方式" "$(_dns_mechanism_label "$mech")"
-    ui_kv "当前 DNS" "$(_dns_current)"
-    ui_menu "选择 DNS" items "← 放弃修改"
-    (( UI_CHOICE < 0 )) && return 0
-    local idx=$UI_CHOICE
-
-    local ips="${DNS_IPS[idx]}"
-
-    # ---- 预览 ----
-    module_begin "确认变更"
-    ui_section "将使用的 DNS"
-    local ip
-    for ip in $ips; do
-        printf '  %s%s%s\n' "$C_BCYAN" "$ip" "$C_RESET"
-    done
-    ui_kv "服务商" "${DNS_NAMES[idx]}"
-
-    ui_section "变更前"
-    ui_kv "当前 DNS" "$(_dns_current)"
-    ui_kv "写入目标" "$(_dns_mechanism_label "$mech")"
-
-    printf '\n'
-    if ! confirm "确认修改?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    # ---- 改之前先确认这些 DNS 服务器是活的 ----
-    module_begin "验证 DNS 服务器"
-    local unreachable=() need_probe=0 probe_rc=0
-    for ip in $ips; do
-        _dns_probe_server "$ip"; probe_rc=$?
-        case "$probe_rc" in
-            0) log_ok "$ip 响应正常" ;;
-            2) need_probe=1; break ;;
-            *) log_warn "$ip 无响应"; unreachable+=("$ip") ;;
-        esac
-    done
-
-    if (( need_probe )); then
-        log_info "系统未装 dig/nslookup/host，跳过直连探测，改由应用后验证。"
-    elif (( ${#unreachable[@]} > 0 )); then
-        log_warn "以下 DNS 无响应: ${unreachable[*]}"
-        if ! confirm "仍要继续吗?" n; then
-            log_info "已取消，未做任何修改。"
-            module_end
-            return 0
-        fi
-    fi
-
-    # ---- 应用 ----
-    module_begin "应用配置"
-    _dns_snapshot "$mech"
-
-    if ! _dns_apply "$mech" "$ips"; then
-        log_err "写入配置失败，正在回滚..."
-        _dns_rollback "$mech"
-        module_end
-        return 1
-    fi
-    log_ok "配置已写入"
-
-    # ---- 验证：解析不通就自动回滚 ----
-    ui_section "验证解析"
-    local ok=0
-    for (( i=0; i<8; i++ )); do
-        if _dns_probe_system; then ok=1; break; fi
-        sleep 0.5
-    done
-
-    if (( ok )); then
-        log_ok "解析正常，DNS 已切换到「${DNS_NAMES[idx]}」。"
-        if (( ${#unreachable[@]} > 0 )); then
-            log_warn "注意: ${unreachable[*]} 之前无响应，建议观察一段时间。"
-        fi
-    else
-        log_err "切换后无法解析域名，正在自动回滚..."
-        _dns_rollback "$mech"
-        if _dns_probe_system; then
-            log_ok "已恢复到变更前的配置，系统解析正常。"
-        else
-            log_err "回滚后仍无法解析，请手动检查 $RESOLV_CONF"
-        fi
-        module_end
-        return 1
-    fi
-
-    module_end
-}
-
-# ============================================================
-# DoT（DNS over TLS，853 端口）
-#
-# 注意 DoT 端点未必等于普通 DNS 的地址：DNSPod 的普通 DNS 是
-# 119.29.29.29，但 DoT 只在 dot.pub（1.12.12.12 / 120.53.53.53）上提供。
-# 所以这里单列一张表，下标与 DNS_NAMES 对应。
-# ============================================================
-DOT_IPS=(
-    "1.1.1.1 1.0.0.1"
-    "8.8.8.8 8.8.4.4"
-    "1.12.12.12 120.53.53.53"
-    "223.5.5.5 223.6.6.6"
-)
-DOT_SNI=(
-    "cloudflare-dns.com"
-    "dns.google"
-    "dot.pub"
-    "dns.alidns.com"
-)
-
-
-# ------------------------------------------------------------
-# 检查 DoT 端点的 853 端口
-#   0 = 可用   1 = 不可用   2 = 无 openssl，无法检查
-#
-# 只测 TCP 连通不够 —— 那只能证明端口开着。这里做完整 TLS 握手并
-# 用 -verify_hostname 校验证书主机名，否则「加密 DNS」可能是连着
-# 一个冒名服务器，加密毫无意义。
-# ------------------------------------------------------------
-_dot_check() {
-    local ip="$1" sni="$2"
-    have_cmd openssl || return 2
-    timeout 12 openssl s_client \
-        -connect "$ip:853" \
-        -servername "$sni" \
-        -verify_hostname "$sni" \
-        -verify_return_error </dev/null 2>&1 \
-        | grep -q 'Verify return code: 0 (ok)'
-}
-
-# ------------------------------------------------------------
-# 后端：只用 systemd-resolved
-#
-# 比过 stubby：后者要装 7 个包共 3.4MB，还多一个常驻守护进程；
-# systemd-resolved 只多装 1 个包（916KB，依赖 systemd/libc/libssl/dbus
-# 基本都已存在），配置就是一个 drop-in，诊断靠 resolvectl。
-#
-# 代价是它必须在 systemd 上跑。非 systemd 系统（Alpine / Devuan / 部分
-# 容器）DoT 直接不可用 —— 这里明确告知，不做静默降级。
-# ------------------------------------------------------------
-_dot_backend() {
-    if [[ ! -d /run/systemd/system ]] || ! have_cmd systemctl; then
-        printf 'unsupported'
-    elif have_cmd resolvectl; then
-        printf 'resolved'          # 已装，零安装
-    else
-        printf 'resolved-install'  # 没装但能装
-    fi
-}
-
-_dot_backend_label() {
-    case "$1" in
-        resolved)         printf 'systemd-resolved（已安装，零安装）' ;;
-        resolved-install) printf 'systemd-resolved（将自动安装，约 916KB）' ;;
-        *)                printf '不可用' ;;
-    esac
-}
-
-# 当前是否已启用 DoT
-_dot_is_enabled() {
-    [[ -s "$RESOLVED_DROPIN" ]] \
-        && grep -qE '^\s*DNSOverTLS\s*=\s*yes' "$RESOLVED_DROPIN" 2>/dev/null
-}
-
-# ------------------------------------------------------------
-# 应用
-# ------------------------------------------------------------
-_dot_apply_resolved() {
-    local idx="$1" ip dns_list=''
-
-    # Debian 默认不装 systemd-resolved，需要时补上
-    if ! have_cmd resolvectl; then
-        log_info "安装 systemd-resolved ..."
-        pkg_refresh >/dev/null 2>&1 || true
-        if ! pkg_install systemd-resolved; then
-            log_err "systemd-resolved 安装失败"
-            return 1
-        fi
-        if ! have_cmd resolvectl; then
-            log_err "安装后仍找不到 resolvectl，无法继续"
-            return 1
-        fi
-        DOT_INSTALLED_RESOLVED=1
-    fi
-
-    for ip in ${DOT_IPS[idx]}; do
-        # IP#主机名 让 resolved 用该主机名校验证书
-        dns_list+="${ip}#${DOT_SNI[idx]} "
-    done
-
-    mkdir -p "$(dirname "$RESOLVED_DROPIN")" || return 1
-    {
-        printf '# 由 Linux 一键配置脚本生成\n'
-        printf '[Resolve]\n'
-        printf 'DNS=%s\n' "${dns_list% }"
-        printf 'DNSOverTLS=yes\n'
-    } >"$RESOLVED_DROPIN" || return 1
-
-    # 用 enable + restart，不要用 enable --now：
-    # 包安装过程很可能已经带着默认配置把服务拉起来了，而 --now 对已经在跑
-    # 的服务不会重启，刚写的 drop-in 就加载不进去。
-    systemctl enable systemd-resolved >/dev/null 2>&1 || true
-    if ! systemctl restart systemd-resolved 2>/dev/null; then
-        log_err "重启 systemd-resolved 失败"
-        return 1
-    fi
-    return 0
-}
-
-# ------------------------------------------------------------
-# 回滚
-# ------------------------------------------------------------
-_dot_rollback() {
-    # 先撤掉我们的 drop-in
-    if [[ -n "${DOT_SNAP_DROPIN_EXISTED:-}" ]]; then
-        printf '%s' "${DOT_SNAP_DROPIN_CONTENT:-}" >"$RESOLVED_DROPIN" 2>/dev/null
-    else
-        rm -f "$RESOLVED_DROPIN"
-    fi
-
-    if [[ -n "${DOT_INSTALLED_RESOLVED:-}" ]]; then
-        # systemd-resolved 是本次装上的：停掉，并把 /etc/resolv.conf 还原成
-        # 普通文件。装包时它的 postinst 会把 resolv.conf 换成指向 stub 的
-        # 符号链接，不还原的话系统解析路径就永久改变了。
-        if have_cmd systemctl; then
-            systemctl disable --now systemd-resolved >/dev/null 2>&1 || true
-        fi
-        rm -f "$RESOLV_CONF"
-        printf '%s' "${DOT_SNAP_RESOLV:-}" >"$RESOLV_CONF" 2>/dev/null
-    else
-        # 本来就有的，重启一下让它回到旧配置即可
-        if have_cmd systemctl; then
-            systemctl restart systemd-resolved >/dev/null 2>&1 || true
-        fi
-    fi
-    return 0
-}
-
-_dot_snapshot() {
-    DOT_INSTALLED_RESOLVED=''
-
-    if [[ -e "$RESOLVED_DROPIN" ]]; then
-        DOT_SNAP_DROPIN_EXISTED=1
-        DOT_SNAP_DROPIN_CONTENT="$(cat "$RESOLVED_DROPIN" 2>/dev/null; printf x)"
-        DOT_SNAP_DROPIN_CONTENT="${DOT_SNAP_DROPIN_CONTENT%x}"
-    else
-        DOT_SNAP_DROPIN_EXISTED=''
-        DOT_SNAP_DROPIN_CONTENT=''
-    fi
-
-    DOT_SNAP_RESOLV="$(cat "$RESOLV_CONF" 2>/dev/null || true; printf x)"
-    DOT_SNAP_RESOLV="${DOT_SNAP_RESOLV%x}"
-}
-
-# ============================================================
-# DoT 主流程
-# ============================================================
-net_dot() {
-    require_root
-
-    local backend
-    backend="$(_dot_backend)"
-
-    # 非 systemd 系统上不做静默降级：直接讲清楚为什么不可用
-    if [[ "$backend" == "unsupported" ]]; then
-        module_begin "DoT 加密 DNS"
-        log_err "当前系统不支持 DoT：本功能依赖 systemd-resolved。"
-        log_info "未检出 systemd（/run/systemd/system 不存在）。"
-        log_info "非 systemd 系统（Alpine / Devuan / 部分容器）请用 stubby 等专用 DoT 转发器。"
-        module_end
-        return 1
-    fi
-
-    local items=() i
-    for (( i=0; i<${#DNS_NAMES[@]}; i++ )); do
-        items+=("启用 ${DNS_NAMES[i]}|${DOT_SNI[i]}")
-    done
-    items+=("关闭 DoT|恢复为普通明文 DNS")
-
-    module_begin "DoT 加密 DNS"
-    ui_kv "实现方式" "$(_dot_backend_label "$backend")"
-    if _dot_is_enabled; then
-        ui_kv "当前状态" "已启用"
-    else
-        ui_kv "当前状态" "未启用"
-    fi
-    ui_menu "DNS over TLS（853 端口）" items "← 返回上级"
-    (( UI_CHOICE < 0 )) && return 0
-    local choice=$UI_CHOICE
-
-    # ---- 关闭 DoT ----
-    if (( choice == ${#DNS_NAMES[@]} )); then
-        local mech
-        mech="$(_dns_mechanism)"
-
-        module_begin "关闭 DoT"
-        ui_kv "实现方式" "$(_dot_backend_label "$backend")"
-        ui_kv "DNS 管理方式" "$(_dns_mechanism_label "$mech")"
-        ui_kv "关闭后 DNS" "${DNS_IPS[0]}（明文）"
-        printf '\n'
-        if ! confirm "确认关闭 DoT，恢复明文 DNS?" n; then
-            log_info "已取消。"
-            module_end
-            return 0
-        fi
-
-        # 恢复明文 DNS 必须走机制分发：resolved 场景下 /etc/resolv.conf 是
-        # 指向它自己生成的 stub 的符号链接，往里写 nameserver 会被立刻重写
-        # 成 127.0.0.53，真正决定上游的是 drop-in。绕开机制直接写文件，
-        # 等于写完就被丢弃，对外却报告「已恢复为明文 DNS」。
-        #
-        # 两套快照都要存：_dot_* 管 drop-in，_dns_* 管 resolv.conf 那条链路，
-        # 它们覆盖的文件不同，缺一个回滚就不完整。
-        _dot_snapshot
-        _dns_snapshot "$mech"
-
-        module_begin "关闭 DoT"
-        rm -f "$RESOLVED_DROPIN"
-
-        if ! _dns_apply "$mech" "${DNS_IPS[0]}"; then
-            log_err "恢复明文 DNS 失败，正在回滚..."
-            _dot_rollback
-            _dns_rollback "$mech"
-            module_end
-            return 1
-        fi
-
-        ui_section "验证解析"
-        local ok=0
-        for (( i=0; i<10; i++ )); do
-            _dns_probe_system && { ok=1; break; }
-            sleep 0.5
-        done
-
-        if (( ok )); then
-            log_ok "DoT 已关闭，DNS 恢复为明文 ${DNS_IPS[0]}。"
-        else
-            log_err "关闭后无法解析域名，正在恢复到关闭前的状态..."
-            _dot_rollback
-            _dns_rollback "$mech"
-            if _dns_probe_system; then
-                log_ok "已回到关闭前的配置，DoT 仍然可用。"
-            else
-                log_err "回滚后仍无法解析，请手动检查 $RESOLV_CONF 与 $RESOLVED_DROPIN"
-            fi
-            module_end
-            return 1
-        fi
-
-        module_end
-        return 0
-    fi
-
-    local idx=$choice
-    local dot_ips="${DOT_IPS[idx]}" sni="${DOT_SNI[idx]}"
-
-    # ---- 预览 ----
-    module_begin "确认启用 DoT"
-    ui_section "加密上游"
-    ui_kv "服务商" "${DNS_NAMES[idx]}"
-    ui_kv "端点" "$dot_ips"
-    ui_kv "证书主机名" "$sni"
-    ui_kv "实现方式" "$(_dot_backend_label "$backend")"
-
-    ui_section "检查 853 端口"
-    local ip reachable=() failed=() rc need_skip=0
-    for ip in $dot_ips; do
-        _dot_check "$ip" "$sni"; rc=$?
-        case "$rc" in
-            0) log_ok "$ip:853 握手通过（证书主机名已校验）"; reachable+=("$ip") ;;
-            2) need_skip=1; break ;;
-            *) log_warn "$ip:853 不可用"; failed+=("$ip") ;;
-        esac
-    done
-
-    if (( need_skip )); then
-        log_warn "系统没有 openssl，无法检查 853 端口。"
-        if ! confirm "跳过检查直接启用?" n; then
-            log_info "已取消，未做任何修改。"
-            module_end
-            return 0
-        fi
-    elif (( ${#reachable[@]} == 0 )); then
-        log_err "所有 DoT 端点都不可用，已中止。"
-        log_info "可能是网络封锁了 853 端口（部分运营商/防火墙会拦）。"
-        module_end
-        return 1
-    elif (( ${#failed[@]} > 0 )); then
-        log_warn "部分端点不可用: ${failed[*]}（将只使用可用的部分）"
-    fi
-
-    printf '\n'
-    if ! confirm "确认启用 DoT?" n; then
-        log_info "已取消，未做任何修改。"
-        module_end
-        return 0
-    fi
-
-    # ---- 应用 ----
-    module_begin "启用 DoT"
-    _dot_snapshot
-
-    if ! _dot_apply_resolved "$idx"; then
-        log_err "启用失败，正在回滚..."
-        _dot_rollback
-        module_end
-        return 1
-    fi
-    log_ok "配置已写入"
-
-    # ---- 验证 ----
-    ui_section "验证解析"
-    local ok=0
-    for (( i=0; i<10; i++ )); do
-        if _dns_probe_system; then ok=1; break; fi
-        sleep 0.5
-    done
-
-    if (( ok )); then
-        log_ok "DoT 已启用，「${DNS_NAMES[idx]}」的查询全程加密。"
-        log_info "验证加密生效: resolvectl status | grep DNSOverTLS"
-        log_info "查看详情: resolvectl status"
-    else
-        log_err "启用后无法解析域名，正在自动回滚..."
-        _dot_rollback
-        if _dns_probe_system; then
-            log_ok "已恢复到启用前的配置，系统解析正常。"
-        else
-            log_err "回滚后仍无法解析，请手动检查 $RESOLV_CONF"
-        fi
-        module_end
-        return 1
-    fi
-
-    module_end
-}
-
 # ============================================================
 # 网络优化 —— 全新部署
 #
@@ -2957,14 +2289,12 @@ net_deploy() {
 menu_network() {
     local items=(
         "网络优化|BBR + fq / 调优 / 并发 全新部署"
-        "DNS 设置|Cloudflare / Google / 腾讯 / 阿里"
-        "DoT 加密 DNS|DNS over TLS，检查 853 端口"
     )
-    local fns=(net_optimize net_dns net_dot)
+    local fns=(net_optimize)
     run_submenu "网络设置" items fns
 }
 
-register_module "network" "网络设置" "menu_network" "优化 / DNS / DoT"
+register_module "network" "网络设置" "menu_network" "BBR / 内核网络参数"
 
 
 # ════════════════════════════════════════════════════════════
@@ -6501,8 +5831,8 @@ register_module "networkd" "networkd" "menu_networkd" "启用 systemd-networkd"
 #   1. 让 resolved 接管 /etc/resolv.conf（改成指向它维护的 stub 的符号链接）
 #   2. 识别并卸载会抢 53 端口的本地解析器（dnsmasq / unbound / named /
 #      pdns-recursor / coredns / stubby / dnscrypt-proxy）
-#   3. 上游 DNS 固定为 Cloudflare + Google，只按本机有没有 IPv4 / IPv6
-#      默认路由来取舍；只写明文，不启用 DoT
+#   3. 上游 DNS 默认固定为 Cloudflare + Google（明文），也可在启用时
+#      从前置列表里换一家；只走明文，不启用 DoT
 #
 # 安全模型与 07-networkd 一致：快照 → 看门狗 → 验证 → 卸载 → 复验 → 确认。
 # 但 DNS 的失败模式不同：网络还在、解析没了，症状是「能 ping IP 不能开网页」，
@@ -6517,6 +5847,48 @@ RESOLVED_STATE_DIR="${RESOLVED_STATE_DIR:-/run/vansour-resolved}"
 RESOLVED_WATCHDOG_UNIT="${RESOLVED_WATCHDOG_UNIT:-vansour-resolved-rollback}"
 RESOLVED_WATCHDOG_DELAY="${RESOLVED_WATCHDOG_DELAY:-120}"
 RESOLVED_PROBE_NAME="${RESOLVED_PROBE_NAME:-example.com}"
+RESOLV_CONF="${RESOLV_CONF:-/etc/resolv.conf}"
+
+# ------------------------------------------------------------
+# 可选上游（明文，主 + 备用）
+#
+# 每一项各配一个同厂备用地址：只写一个 nameserver 等于单点故障，
+# 主地址挂了整体就不可用。默认用第 0 项（Cloudflare + Google）。
+#
+# 只保留明文 —— DoT 需要 853 端口与证书主机名校验，是另一套流程，
+# 本模块不提供。
+# ------------------------------------------------------------
+RESOLVED_DNS_NAMES=(
+    "Cloudflare + Google"
+    "Cloudflare"
+    "Google"
+    "DNSPod 腾讯"
+    "AliDNS 阿里"
+)
+RESOLVED_DNS_V4_SETS=(
+    "1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4"
+    "1.1.1.1 1.0.0.1"
+    "8.8.8.8 8.8.4.4"
+    "119.29.29.29 119.28.28.28"
+    "223.5.5.5 223.6.6.6"
+)
+RESOLVED_DNS_V6_SETS=(
+    "2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844"
+    "2606:4700:4700::1111 2606:4700:4700::1001"
+    "2001:4860:4860::8888 2001:4860:4860::8844"
+    ""
+    ""
+)
+RESOLVED_DNS_NOTES=(
+    "境外 · 默认"
+    "境外 · 隐私优先"
+    "境外 · 老牌稳定"
+    "境内 · 腾讯"
+    "境内 · 阿里"
+)
+
+# 选定的上游下标。启用流程开头会让用户选，默认 0。
+RESOLVED_DNS_CHOICE=0
 
 # 会与 resolved 抢 53 端口的解析器。单元名 -> 各发行版的包名。
 RESOLVED_CONFLICT_UNITS=(dnsmasq unbound named pdns-recursor coredns stubby dnscrypt-proxy)
@@ -6611,15 +5983,6 @@ _resolved_port53_holders() {
         | sort -u
 }
 
-# 固定上游：Cloudflare 与 Google，各配一个备用地址。
-# 不读现状 DNS —— 换掉现有解析器的目的就是统一到这两家，
-# 沿用旧配置等于把别人写死的东西继续带着走。
-RESOLVED_DNS_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4)
-RESOLVED_DNS_V6=(
-    2606:4700:4700::1111 2606:4700:4700::1001
-    2001:4860:4860::8888 2001:4860:4860::8844
-)
-
 # 本机是否真的有可用的 IPv4 / IPv6。
 # 判据是默认路由而不是「有没有地址」：只有 link-local 的 IPv6 地址
 # 写进去也无法解析。
@@ -6633,12 +5996,18 @@ _resolved_has_ipv6() {
 
 # 要写入的 DNS 列表（空格分隔）。只含明文地址，不含 DoT 的 #主机名。
 _resolved_upstream_dns() {
-    local out=()
-    _resolved_has_ipv4 && out+=("${RESOLVED_DNS_V4[@]}")
-    _resolved_has_ipv6 && out+=("${RESOLVED_DNS_V6[@]}")
+    local i="${RESOLVED_DNS_CHOICE:-0}" out=()
+    ((${#RESOLVED_DNS_V4_SETS[@]})) || return 0
+    ((i >= 0 && i < ${#RESOLVED_DNS_V4_SETS[@]})) || i=0
+
+    local -a v4 v6
+    read -ra v4 <<<"${RESOLVED_DNS_V4_SETS[i]}"
+    read -ra v6 <<<"${RESOLVED_DNS_V6_SETS[i]}"
+    _resolved_has_ipv4 && out+=("${v4[@]}")
+    _resolved_has_ipv6 && out+=("${v6[@]}")
     # 两个协议栈都没有默认路由时退回 IPv4 那组：配置总得写点东西，
     # 而且这种机器本来就上不了网，写什么都不会更糟。
-    ((${#out[@]})) || out=("${RESOLVED_DNS_V4[@]}")
+    ((${#out[@]})) || out=("${v4[@]}")
     printf '%s\n' "${out[@]}"
 }
 
@@ -6646,6 +6015,47 @@ _resolved_upstream_dns() {
 # 只查一次不够：resolved 刚重启时它自己的上游连接尚未建立。
 _resolved_probe_system() {
     getent hosts "$RESOLVED_PROBE_NAME" >/dev/null 2>&1
+}
+
+# 直接问指定 DNS 服务器能否解析。
+#   0 = 可用   1 = 不可用   2 = 系统上没有查询工具，无法判断
+#
+# nslookup 有 bind / busybox 等多个实现，退出码语义不完全一致，而失败
+# 信息（timed out / SERVFAIL 等）一定会出现在输出里。以输出为准更稳。
+_resolved_probe_server() {
+    local server="$1" out rc
+
+    if have_cmd dig; then
+        out="$(dig +short +time=3 +tries=1 "@$server" "$RESOLVED_PROBE_NAME" A 2>&1)" && rc=0 || rc=$?
+        ((rc == 0)) && [[ -n "$out" ]] && return 0
+        return 1
+    fi
+
+    if have_cmd host; then
+        out="$(host -W 3 "$RESOLVED_PROBE_NAME" "$server" 2>&1)" && rc=0 || rc=$?
+        ((rc == 0)) && printf '%s' "$out" | grep -q 'has address' && return 0
+        return 1
+    fi
+
+    local is_busybox=0
+    if have_cmd nslookup; then
+        out="$(nslookup "$RESOLVED_PROBE_NAME" "$server" 2>&1)"
+    elif have_cmd busybox; then
+        is_busybox=1
+        out="$(busybox nslookup "$RESOLVED_PROBE_NAME" "$server" 2>&1)"
+    else
+        return 2
+    fi
+
+    if printf '%s' "$out" | grep -qiE 'timed out|no servers could be reached|SERVFAIL|REFUSED|NXDOMAIN|can.t find'; then
+        return 1
+    fi
+    if ((is_busybox)); then
+        printf '%s' "$out" | grep -q 'Name:' && return 0
+    else
+        printf '%s' "$out" | grep -q 'Non-authoritative answer' && return 0
+    fi
+    return 1
 }
 
 # nsswitch.conf 里 resolve 模块的位置。不在 hosts 行里的话，
@@ -7109,12 +6519,21 @@ resolved_enable() {
 
     module_begin "启用 systemd-resolved"
 
+    # ---- 选上游（明文）----
+    local items=() i
+    for ((i = 0; i < ${#RESOLVED_DNS_NAMES[@]}; i++)); do
+        items+=("${RESOLVED_DNS_NAMES[i]}|${RESOLVED_DNS_NOTES[i]}")
+    done
+    ui_menu "选择上游 DNS（明文）" items "← 放弃启用"
+    ((UI_CHOICE < 0)) && return 0
+    RESOLVED_DNS_CHOICE=$UI_CHOICE
+
     # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启解析服务
     if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] \
        && [[ ! -e "$RESOLVED_CONF_FILE" ]] && _resolved_probe_system; then
         log_info "systemd-resolved 已经在运行，resolv.conf 已指向 stub，解析正常。"
-        log_info "无需重复启用；上游 DNS 固定为 Cloudflare + Google，由本模块写入的"
-        log_info "$RESOLVED_OUR_DROPIN 决定。"
+        log_info "无需重复启用；上游由本模块写入的 $RESOLVED_OUR_DROPIN 决定。"
+        log_info "要换上游请重新执行本功能并在第一步选择。"
         module_end
         return 0
     fi
@@ -7147,12 +6566,38 @@ resolved_enable() {
     local nss_ok=1
     _resolved_nss_ok || nss_ok=0
 
+    # ---- 可达性探测 ----
+    # 写进去之前先确认这些地址真的能解析，否则切换后必然解析失败，
+    # 只能靠看门狗回滚收场。
+    module_begin "探测上游 DNS"
+    local unreachable=() need_skip=0 probe_rc=0 ip
+    for ip in $(_resolved_upstream_dns); do
+        _resolved_probe_server "$ip"
+        probe_rc=$?
+        case "$probe_rc" in
+            0) log_ok "$ip 响应正常" ;;
+            2) need_skip=1; break ;;
+            *) log_warn "$ip 无响应"; unreachable+=("$ip") ;;
+        esac
+    done
+    if ((need_skip)); then
+        log_info "系统未装 dig/nslookup/host，跳过直连探测，改由应用后验证。"
+    elif ((${#unreachable[@]})); then
+        log_warn "以下 DNS 无响应: ${unreachable[*]}"
+        if ! confirm "仍要继续吗?" n; then
+            log_info "已取消，未做任何修改。"
+            module_end
+            return 0
+        fi
+    fi
+
     # ---- 预览 ----
     module_begin "启用 systemd-resolved · 确认"
     ui_section "当前状态"
     ui_kv "服务" "$(_resolved_active && echo 运行中 || echo 未运行)"
     ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
     ui_kv "IPv4 / IPv6" "$(_resolved_has_ipv4 && echo 有 || echo 无) / $(_resolved_has_ipv6 && echo 有 || echo 无)"
+    ui_kv "服务商" "${RESOLVED_DNS_NAMES[RESOLVED_DNS_CHOICE]}"
 
     ui_section "将写入的上游 DNS（明文）"
     local d
@@ -7395,13 +6840,13 @@ resolved_enable() {
 menu_resolved() {
     local items=(
         "状态查看|服务 / resolv.conf 模式 / 上游 DNS / 冲突解析器"
-        "启用 systemd-resolved|接管 DNS 解析，带自动回滚"
+        "启用 systemd-resolved|选择上游并接管 DNS 解析，带自动回滚"
     )
     local fns=(resolved_status resolved_enable)
     run_submenu "systemd-resolved" items fns
 }
 
-register_module "resolved" "systemd-resolved" "menu_resolved" "启用 systemd-resolved"
+register_module "resolved" "systemd-resolved" "menu_resolved" "DNS 解析 / 上游选择"
 
 
 # ════════════════════════════════════════════════════════════

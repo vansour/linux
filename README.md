@@ -86,7 +86,7 @@ linux/
 │   ├── 01-system.sh     # 系统信息
 │   ├── 02-update.sh     # 系统更新
 │   ├── 03-tools.sh      # 常用工具（Docker / gh / nginx / 测速）
-│   ├── 04-network.sh    # 网络设置（优化 / DNS / DoT）
+│   ├── 04-network.sh    # 网络设置（BBR / 内核网络参数）
 │   ├── 05-swap.sh       # Swap 管理（添加 / 删除 / swappiness）
 │   ├── 06-time.sh       # 时间与时区（时区设置 / timesyncd 校时）
 │   ├── 07-networkd.sh   # 启用 systemd-networkd（带自动回滚）

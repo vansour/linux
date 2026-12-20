@@ -9,8 +9,8 @@
 #   1. 让 resolved 接管 /etc/resolv.conf（改成指向它维护的 stub 的符号链接）
 #   2. 识别并卸载会抢 53 端口的本地解析器（dnsmasq / unbound / named /
 #      pdns-recursor / coredns / stubby / dnscrypt-proxy）
-#   3. 上游 DNS 固定为 Cloudflare + Google，只按本机有没有 IPv4 / IPv6
-#      默认路由来取舍；只写明文，不启用 DoT
+#   3. 上游 DNS 默认固定为 Cloudflare + Google（明文），也可在启用时
+#      从前置列表里换一家；只走明文，不启用 DoT
 #
 # 安全模型与 07-networkd 一致：快照 → 看门狗 → 验证 → 卸载 → 复验 → 确认。
 # 但 DNS 的失败模式不同：网络还在、解析没了，症状是「能 ping IP 不能开网页」，
@@ -25,6 +25,48 @@ RESOLVED_STATE_DIR="${RESOLVED_STATE_DIR:-/run/vansour-resolved}"
 RESOLVED_WATCHDOG_UNIT="${RESOLVED_WATCHDOG_UNIT:-vansour-resolved-rollback}"
 RESOLVED_WATCHDOG_DELAY="${RESOLVED_WATCHDOG_DELAY:-120}"
 RESOLVED_PROBE_NAME="${RESOLVED_PROBE_NAME:-example.com}"
+RESOLV_CONF="${RESOLV_CONF:-/etc/resolv.conf}"
+
+# ------------------------------------------------------------
+# 可选上游（明文，主 + 备用）
+#
+# 每一项各配一个同厂备用地址：只写一个 nameserver 等于单点故障，
+# 主地址挂了整体就不可用。默认用第 0 项（Cloudflare + Google）。
+#
+# 只保留明文 —— DoT 需要 853 端口与证书主机名校验，是另一套流程，
+# 本模块不提供。
+# ------------------------------------------------------------
+RESOLVED_DNS_NAMES=(
+    "Cloudflare + Google"
+    "Cloudflare"
+    "Google"
+    "DNSPod 腾讯"
+    "AliDNS 阿里"
+)
+RESOLVED_DNS_V4_SETS=(
+    "1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4"
+    "1.1.1.1 1.0.0.1"
+    "8.8.8.8 8.8.4.4"
+    "119.29.29.29 119.28.28.28"
+    "223.5.5.5 223.6.6.6"
+)
+RESOLVED_DNS_V6_SETS=(
+    "2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888 2001:4860:4860::8844"
+    "2606:4700:4700::1111 2606:4700:4700::1001"
+    "2001:4860:4860::8888 2001:4860:4860::8844"
+    ""
+    ""
+)
+RESOLVED_DNS_NOTES=(
+    "境外 · 默认"
+    "境外 · 隐私优先"
+    "境外 · 老牌稳定"
+    "境内 · 腾讯"
+    "境内 · 阿里"
+)
+
+# 选定的上游下标。启用流程开头会让用户选，默认 0。
+RESOLVED_DNS_CHOICE=0
 
 # 会与 resolved 抢 53 端口的解析器。单元名 -> 各发行版的包名。
 RESOLVED_CONFLICT_UNITS=(dnsmasq unbound named pdns-recursor coredns stubby dnscrypt-proxy)
@@ -119,15 +161,6 @@ _resolved_port53_holders() {
         | sort -u
 }
 
-# 固定上游：Cloudflare 与 Google，各配一个备用地址。
-# 不读现状 DNS —— 换掉现有解析器的目的就是统一到这两家，
-# 沿用旧配置等于把别人写死的东西继续带着走。
-RESOLVED_DNS_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4)
-RESOLVED_DNS_V6=(
-    2606:4700:4700::1111 2606:4700:4700::1001
-    2001:4860:4860::8888 2001:4860:4860::8844
-)
-
 # 本机是否真的有可用的 IPv4 / IPv6。
 # 判据是默认路由而不是「有没有地址」：只有 link-local 的 IPv6 地址
 # 写进去也无法解析。
@@ -141,12 +174,18 @@ _resolved_has_ipv6() {
 
 # 要写入的 DNS 列表（空格分隔）。只含明文地址，不含 DoT 的 #主机名。
 _resolved_upstream_dns() {
-    local out=()
-    _resolved_has_ipv4 && out+=("${RESOLVED_DNS_V4[@]}")
-    _resolved_has_ipv6 && out+=("${RESOLVED_DNS_V6[@]}")
+    local i="${RESOLVED_DNS_CHOICE:-0}" out=()
+    ((${#RESOLVED_DNS_V4_SETS[@]})) || return 0
+    ((i >= 0 && i < ${#RESOLVED_DNS_V4_SETS[@]})) || i=0
+
+    local -a v4 v6
+    read -ra v4 <<<"${RESOLVED_DNS_V4_SETS[i]}"
+    read -ra v6 <<<"${RESOLVED_DNS_V6_SETS[i]}"
+    _resolved_has_ipv4 && out+=("${v4[@]}")
+    _resolved_has_ipv6 && out+=("${v6[@]}")
     # 两个协议栈都没有默认路由时退回 IPv4 那组：配置总得写点东西，
     # 而且这种机器本来就上不了网，写什么都不会更糟。
-    ((${#out[@]})) || out=("${RESOLVED_DNS_V4[@]}")
+    ((${#out[@]})) || out=("${v4[@]}")
     printf '%s\n' "${out[@]}"
 }
 
@@ -154,6 +193,47 @@ _resolved_upstream_dns() {
 # 只查一次不够：resolved 刚重启时它自己的上游连接尚未建立。
 _resolved_probe_system() {
     getent hosts "$RESOLVED_PROBE_NAME" >/dev/null 2>&1
+}
+
+# 直接问指定 DNS 服务器能否解析。
+#   0 = 可用   1 = 不可用   2 = 系统上没有查询工具，无法判断
+#
+# nslookup 有 bind / busybox 等多个实现，退出码语义不完全一致，而失败
+# 信息（timed out / SERVFAIL 等）一定会出现在输出里。以输出为准更稳。
+_resolved_probe_server() {
+    local server="$1" out rc
+
+    if have_cmd dig; then
+        out="$(dig +short +time=3 +tries=1 "@$server" "$RESOLVED_PROBE_NAME" A 2>&1)" && rc=0 || rc=$?
+        ((rc == 0)) && [[ -n "$out" ]] && return 0
+        return 1
+    fi
+
+    if have_cmd host; then
+        out="$(host -W 3 "$RESOLVED_PROBE_NAME" "$server" 2>&1)" && rc=0 || rc=$?
+        ((rc == 0)) && printf '%s' "$out" | grep -q 'has address' && return 0
+        return 1
+    fi
+
+    local is_busybox=0
+    if have_cmd nslookup; then
+        out="$(nslookup "$RESOLVED_PROBE_NAME" "$server" 2>&1)"
+    elif have_cmd busybox; then
+        is_busybox=1
+        out="$(busybox nslookup "$RESOLVED_PROBE_NAME" "$server" 2>&1)"
+    else
+        return 2
+    fi
+
+    if printf '%s' "$out" | grep -qiE 'timed out|no servers could be reached|SERVFAIL|REFUSED|NXDOMAIN|can.t find'; then
+        return 1
+    fi
+    if ((is_busybox)); then
+        printf '%s' "$out" | grep -q 'Name:' && return 0
+    else
+        printf '%s' "$out" | grep -q 'Non-authoritative answer' && return 0
+    fi
+    return 1
 }
 
 # nsswitch.conf 里 resolve 模块的位置。不在 hosts 行里的话，
@@ -617,12 +697,21 @@ resolved_enable() {
 
     module_begin "启用 systemd-resolved"
 
+    # ---- 选上游（明文）----
+    local items=() i
+    for ((i = 0; i < ${#RESOLVED_DNS_NAMES[@]}; i++)); do
+        items+=("${RESOLVED_DNS_NAMES[i]}|${RESOLVED_DNS_NOTES[i]}")
+    done
+    ui_menu "选择上游 DNS（明文）" items "← 放弃启用"
+    ((UI_CHOICE < 0)) && return 0
+    RESOLVED_DNS_CHOICE=$UI_CHOICE
+
     # 已经是目标状态就不折腾 —— 尤其不要因为「再跑一次」重启解析服务
     if _resolved_active && [[ "$(_resolved_resolv_mode)" == "stub" ]] \
        && [[ ! -e "$RESOLVED_CONF_FILE" ]] && _resolved_probe_system; then
         log_info "systemd-resolved 已经在运行，resolv.conf 已指向 stub，解析正常。"
-        log_info "无需重复启用；上游 DNS 固定为 Cloudflare + Google，由本模块写入的"
-        log_info "$RESOLVED_OUR_DROPIN 决定。"
+        log_info "无需重复启用；上游由本模块写入的 $RESOLVED_OUR_DROPIN 决定。"
+        log_info "要换上游请重新执行本功能并在第一步选择。"
         module_end
         return 0
     fi
@@ -655,12 +744,38 @@ resolved_enable() {
     local nss_ok=1
     _resolved_nss_ok || nss_ok=0
 
+    # ---- 可达性探测 ----
+    # 写进去之前先确认这些地址真的能解析，否则切换后必然解析失败，
+    # 只能靠看门狗回滚收场。
+    module_begin "探测上游 DNS"
+    local unreachable=() need_skip=0 probe_rc=0 ip
+    for ip in $(_resolved_upstream_dns); do
+        _resolved_probe_server "$ip"
+        probe_rc=$?
+        case "$probe_rc" in
+            0) log_ok "$ip 响应正常" ;;
+            2) need_skip=1; break ;;
+            *) log_warn "$ip 无响应"; unreachable+=("$ip") ;;
+        esac
+    done
+    if ((need_skip)); then
+        log_info "系统未装 dig/nslookup/host，跳过直连探测，改由应用后验证。"
+    elif ((${#unreachable[@]})); then
+        log_warn "以下 DNS 无响应: ${unreachable[*]}"
+        if ! confirm "仍要继续吗?" n; then
+            log_info "已取消，未做任何修改。"
+            module_end
+            return 0
+        fi
+    fi
+
     # ---- 预览 ----
     module_begin "启用 systemd-resolved · 确认"
     ui_section "当前状态"
     ui_kv "服务" "$(_resolved_active && echo 运行中 || echo 未运行)"
     ui_kv "resolv.conf" "$(_resolved_mode_label "$(_resolved_resolv_mode)")"
     ui_kv "IPv4 / IPv6" "$(_resolved_has_ipv4 && echo 有 || echo 无) / $(_resolved_has_ipv6 && echo 有 || echo 无)"
+    ui_kv "服务商" "${RESOLVED_DNS_NAMES[RESOLVED_DNS_CHOICE]}"
 
     ui_section "将写入的上游 DNS（明文）"
     local d
@@ -903,10 +1018,10 @@ resolved_enable() {
 menu_resolved() {
     local items=(
         "状态查看|服务 / resolv.conf 模式 / 上游 DNS / 冲突解析器"
-        "启用 systemd-resolved|接管 DNS 解析，带自动回滚"
+        "启用 systemd-resolved|选择上游并接管 DNS 解析，带自动回滚"
     )
     local fns=(resolved_status resolved_enable)
     run_submenu "systemd-resolved" items fns
 }
 
-register_module "resolved" "systemd-resolved" "menu_resolved" "启用 systemd-resolved"
+register_module "resolved" "systemd-resolved" "menu_resolved" "DNS 解析 / 上游选择"
