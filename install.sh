@@ -361,11 +361,6 @@ pause() {
 
 APP_NAME="${APP_NAME:-Linux 一键配置脚本}"
 
-# 边框字符
-BOX_TL='╔' BOX_TR='╗' BOX_BL='╚' BOX_BR='╝'
-BOX_H='═'  BOX_V='║'  BOX_ML='╠' BOX_MR='╣'
-BOX_L='─'
-
 UI_CHOICE=-1          # ui_menu 的返回值：选项下标(0起)，-1 表示返回/退出
 
 # ------------------------------------------------------------
@@ -411,27 +406,6 @@ _pad_right() {
     return 0
 }
 
-# 居中（左右各补空格）
-_pad_center() {
-    local str="$1" target="$2" w left right
-    w=$(_str_width "$str")
-    if (( w >= target )); then printf '%s' "$str"; return 0; fi
-    left=$(( (target - w) / 2 ))
-    right=$(( target - w - left ))
-    printf '%*s%s%*s' "$left" '' "$str" "$right" ''
-}
-
-# ------------------------------------------------------------
-# 终端信息
-# ------------------------------------------------------------
-term_width() {
-    local w="${COLUMNS:-0}"
-    (( w > 0 )) || w="$(tput cols 2>/dev/null || echo 80)"
-    (( w >= 46 )) || w=46
-    (( w <= 100 )) || w=100
-    printf '%s' "$w"
-}
-
 ui_clear() {
     if [[ -t 1 ]]; then
         printf '\033[2J\033[H'
@@ -450,47 +424,26 @@ ui_screen() {
 # 顶部横幅
 # ------------------------------------------------------------
 ui_banner() {
-    local w inner title line1 line2
-    w=$(term_width)
-    inner=$(( w - 2 ))                      # 两个 ║ 各占 1 列，其余为内容宽度
+    local line1 line2
 
-    title="$APP_NAME"
     line1="${DISTRO_NAME}${DISTRO_VERSION:+ $DISTRO_VERSION}  |  $ARCH  |  ${DISTRO_FAMILY}"
     if is_root; then
-        line2="权限: root ✓"
+        line2="权限: root"
     else
-        line2="权限: 普通用户 (${USER:-?}) — 部分功能不可用"
+        line2="权限: 普通用户 (${USER:-?})，部分功能不可用"
     fi
 
     printf '\n'
-    printf '%s%s%s\n' "$C_BCYAN" "${BOX_TL}$(_repeat "$BOX_H" $(( w - 2 )))${BOX_TR}" "$C_RESET"
-    printf '%s%s%s%s%s%s%s\n' "$C_BCYAN" "$BOX_V" "$C_RESET" \
-        "$(_pad_center "$C_BOLD$title$C_RESET" "$inner")" "$C_BCYAN" "$BOX_V" "$C_RESET"
-    printf '%s%s%s\n' "$C_BCYAN" "${BOX_ML}$(_repeat "$BOX_H" $(( w - 2 )))${BOX_MR}" "$C_RESET"
-    printf '%s%s%s%s%s%s%s\n' "$C_BCYAN" "$BOX_V" "$C_RESET" \
-        "$(_pad_right " $line1" "$inner")" "$C_BCYAN" "$BOX_V" "$C_RESET"
-    printf '%s%s%s%s%s%s%s\n' "$C_BCYAN" "$BOX_V" "$C_RESET" \
-        "$(_pad_right " $line2" "$inner")" "$C_BCYAN" "$BOX_V" "$C_RESET"
-    printf '%s%s%s\n\n' "$C_BCYAN" "${BOX_BL}$(_repeat "$BOX_H" $(( w - 2 )))${BOX_BR}" "$C_RESET"
-}
-
-_repeat() {
-    local ch="$1" n="$2" out=''
-    (( n > 0 )) || { printf ''; return 0; }
-    printf -v out '%*s' "$n" ''
-    printf '%s' "${out// /$ch}"
+    printf ' %s%s%s\n' "$C_BOLD$C_BCYAN" "$APP_NAME" "$C_RESET"
+    printf ' %s%s\n' "$C_DIM" "$line1"
+    printf ' %s%s%s\n\n' "$C_DIM" "$line2" "$C_RESET"
 }
 
 # ------------------------------------------------------------
 # 页面 / 分节标题
 # ------------------------------------------------------------
 ui_title() {
-    local text="$1" w line
-    w=$(term_width)
-    line="$(_repeat "$BOX_L" "$(( w - 2 ))")"
-    printf '%s%s%s\n' "$C_DIM" "$line" "$C_RESET"
-    printf ' %s%s%s\n' "$C_BOLD$C_BBLUE" "$text" "$C_RESET"
-    printf '%s%s%s\n\n' "$C_DIM" "$line" "$C_RESET"
+    printf ' %s%s%s\n\n' "$C_BOLD$C_BBLUE" "$1" "$C_RESET"
 }
 
 ui_section() {
@@ -509,18 +462,14 @@ ui_kv() {
 # ------------------------------------------------------------
 # 菜单
 #   ui_menu <标题> <选项数组名> [返回项文案]
-#   选项文案格式支持 "标题|说明"，说明以暗色显示
+#   选项里带 "标题|说明" 时只显示标题部分，说明不渲染
 #   结果写入全局 UI_CHOICE (0 起下标)，选了返回项则为 -1
-#
-# 一律单列，一项一行。双列要在固定列宽里塞下中英混排的「标题 + 说明」，
-# 说明稍长就会撑破列宽把右边一列顶歪（80 列终端下必然发生），
-# 宽度算错时还会整体错位 —— 单列没有这个约束。
 # ------------------------------------------------------------
 ui_menu() {
     local title="$1" arr_name="$2" back_label="${3:-← 返回}"
     local -n _items="$arr_name"
     local count=${#_items[@]}
-    local i label desc cell
+    local i label
 
     UI_CHOICE=-1
     [[ "$count" -gt 0 ]] || { log_warn "菜单无可用选项"; return 1; }
@@ -529,13 +478,7 @@ ui_menu() {
 
     for (( i=0; i<count; i++ )); do
         label="${_items[i]%%|*}"
-        desc="${_items[i]#*|}"
-        [[ "$desc" == "${_items[i]}" ]] && desc=""
-        cell="$(printf '%s%2d)%s %s' "$C_BCYAN" $(( i + 1 )) "$C_RESET" "$label")"
-        if [[ -n "$desc" ]]; then
-            cell="$cell ${C_DIM}${desc}${C_RESET}"
-        fi
-        printf ' %s\n' "$cell"
+        printf ' %s%2d)%s %s\n' "$C_BCYAN" $(( i + 1 )) "$C_RESET" "$label"
     done
 
     printf ' %s%2d)%s %s%s%s\n\n' "$C_DIM" 0 "$C_RESET" "$C_DIM" "$back_label" "$C_RESET"
@@ -1084,10 +1027,10 @@ sys_network_iface() {
 # ---- 模块入口 ----
 menu_system() {
     local items=(
-        "系统概览|主机名 / 发行版 / 内核 / 运行时长"
-        "CPU 内存|型号 / 核心数 / 占用 / Swap"
-        "磁盘空间|分区容量与 inode 使用率"
-        "网络接口|网卡 / IP / 网关 / DNS"
+        "系统概览"
+        "CPU 内存"
+        "磁盘空间"
+        "网络接口"
     )
     local fns=(sys_overview sys_resource sys_disk sys_network_iface)
     run_submenu "系统信息" items fns
@@ -1416,7 +1359,7 @@ deb_mirror_switch() {
 
 menu_update() {
     local items=(
-        "更换镜像源|Debian 官方 / 中科大 / 清华"
+        "更换镜像源"
     )
     local fns=(deb_mirror_switch)
     run_submenu "系统更新" items fns
@@ -1851,10 +1794,10 @@ tools_speedtest() {
 
 menu_tools() {
     local items=(
-        "Docker|官方一键脚本，含 compose 插件"
-        "GitHub CLI|官方源安装 gh"
-        "nginx 主线版|nginx.org 官方源"
-        "Speedtest|Ookla 官方源"
+        "Docker"
+        "GitHub CLI"
+        "nginx 主线版"
+        "Speedtest"
     )
     local fns=(tools_docker tools_gh tools_nginx tools_speedtest)
     run_submenu "常用工具" items fns
@@ -2133,7 +2076,7 @@ _net_verify() {
 # ============================================================
 net_optimize() {
     local items=(
-        "全新部署|清空网络配置后重建：BBR + fq + 调优 + 并发"
+        "全新部署"
     )
     local fns=(net_deploy)
     run_submenu "网络优化" items fns
@@ -2306,7 +2249,7 @@ net_deploy() {
 
 menu_network() {
     local items=(
-        "网络优化|BBR + fq / 调优 / 并发 全新部署"
+        "网络优化"
     )
     local fns=(net_optimize)
     run_submenu "网络设置" items fns
@@ -3078,14 +3021,14 @@ swap_zram_enable() {
 
 menu_swap() {
     local items=(
-        "状态查看|zram / swap 用量 / swappiness"
-        "配置 zram|清空所有 swap 后按「内存 MB − 1」创建 zram0"
+        "状态查看"
+        "配置 zram"
     )
     local fns=(swap_status swap_zram_enable)
     run_submenu "Swap 管理" items fns
 }
 
-register_module "swap" "Swap 管理" "menu_swap" "zram / swappiness"
+register_module "swap" "交换空间" "menu_swap" "zram"
 
 
 # ════════════════════════════════════════════════════════════
@@ -4843,11 +4786,11 @@ time_ntp_sync() {
 # ============================================================
 menu_time() {
     local items=(
-        "状态查看|时间 / 时区 / 校时服务状态，不做任何修改"
-        "设置时区|常用列表或手动输入，改前预览确认"
-        "启用自动校时|固定 Cloudflare + Google，卸载冲突校时服务"
-        "关闭自动校时|停用 NTP，不卸载软件包"
-        "立即校时|重启校时服务并等待同步"
+        "状态查看"
+        "设置时区"
+        "启用自动校时"
+        "关闭自动校时"
+        "立即校时"
     )
     local fns=(time_status time_set_tz time_ntp_on time_ntp_off time_ntp_sync)
     run_submenu "时间与时区" items fns
@@ -5772,14 +5715,14 @@ _netd_short_status() {
 
 menu_networkd() {
     local items=(
-        "状态查看|networkd 是否在跑 / 链路归属 / 冲突服务"
-        "启用 systemd-networkd|生成等价配置并迁移，带自动回滚"
+        "状态查看"
+        "启用 systemd-networkd"
     )
     local fns=(netd_status netd_enable)
     run_submenu "systemd-networkd" items fns
 }
 
-register_module "networkd" "networkd" "menu_networkd" "启用 systemd-networkd"
+register_module "networkd" "网络管理" "menu_networkd" "启用 systemd-networkd"
 
 
 # ════════════════════════════════════════════════════════════
@@ -6669,14 +6612,14 @@ resolved_enable() {
 
 menu_resolved() {
     local items=(
-        "状态查看|服务 / resolv.conf 模式 / 上游 DNS / 冲突解析器"
-        "启用 systemd-resolved|接管 DNS 解析，固定 Cloudflare + Google"
+        "状态查看"
+        "启用 systemd-resolved"
     )
     local fns=(resolved_status resolved_enable)
     run_submenu "systemd-resolved" items fns
 }
 
-register_module "resolved" "systemd-resolved" "menu_resolved" "DNS 解析（固定 CF + Google）"
+register_module "resolved" "DNS 解析" "menu_resolved" "启用 systemd-resolved"
 
 
 # ════════════════════════════════════════════════════════════
@@ -6836,10 +6779,7 @@ main() {
         printf '已注册 %d 个模块:\n' "${#MAIN_ITEMS[@]}"
         local i
         for (( i=0; i<${#MAIN_ITEMS[@]}; i++ )); do
-            # 用 _pad_right 而不是 printf 的 %-16s：后者按字符数补齐，
-            # 汉字是双宽字符，标题长度一变说明列就错开
-            printf '  %2d) %s %s\n' $(( i + 1 )) \
-                "$(_pad_right "${MAIN_ITEMS[i]%%|*}" 16)" "${MAIN_ITEMS[i]#*|}"
+            printf '  %2d) %s\n' $(( i + 1 )) "${MAIN_ITEMS[i]%%|*}"
         done
         exit 0
     fi

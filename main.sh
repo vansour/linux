@@ -153,10 +153,7 @@ main() {
         printf '已注册 %d 个模块:\n' "${#MAIN_ITEMS[@]}"
         local i
         for (( i=0; i<${#MAIN_ITEMS[@]}; i++ )); do
-            # 用 _pad_right 而不是 printf 的 %-16s：后者按字符数补齐，
-            # 汉字是双宽字符，标题长度一变说明列就错开
-            printf '  %2d) %s %s\n' $(( i + 1 )) \
-                "$(_pad_right "${MAIN_ITEMS[i]%%|*}" 16)" "${MAIN_ITEMS[i]#*|}"
+            printf '  %2d) %s\n' $(( i + 1 )) "${MAIN_ITEMS[i]%%|*}"
         done
         exit 0
     fi

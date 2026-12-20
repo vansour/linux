@@ -316,7 +316,7 @@ deb_mirror_switch() {
 
 menu_update() {
     local items=(
-        "更换镜像源|Debian 官方 / 中科大 / 清华"
+        "更换镜像源"
     )
     local fns=(deb_mirror_switch)
     run_submenu "系统更新" items fns

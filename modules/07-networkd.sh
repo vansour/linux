@@ -912,11 +912,11 @@ _netd_short_status() {
 
 menu_networkd() {
     local items=(
-        "状态查看|networkd 是否在跑 / 链路归属 / 冲突服务"
-        "启用 systemd-networkd|生成等价配置并迁移，带自动回滚"
+        "状态查看"
+        "启用 systemd-networkd"
     )
     local fns=(netd_status netd_enable)
     run_submenu "systemd-networkd" items fns
 }
 
-register_module "networkd" "networkd" "menu_networkd" "启用 systemd-networkd"
+register_module "networkd" "网络管理" "menu_networkd" "启用 systemd-networkd"

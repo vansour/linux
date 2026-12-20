@@ -9,8 +9,7 @@
 ## 特性
 
 - **零依赖**：只用 bash + coreutils，不依赖 whiptail/dialog/python
-- **中英文混排对齐**：自实现 CJK 宽字符计算，中文菜单不会错位
-- **单列菜单**：一项一行，不受终端宽度与中英混排宽度的影响
+- **纯中文界面**：菜单与提示一律中文，一项一行，不显示英文说明后缀
 - **发行版自动识别**：debian / rhel / arch / alpine / suse 五大分支，包管理命令自动适配
 - **模块化**：新增功能 = 新增一个 `modules/*.sh` 文件，不用改主程序
 - **单文件分发**：开发用多文件，分发用一个自包含 `install.sh`
@@ -79,7 +78,7 @@ linux/
 ├── .githooks/           # pre-commit：源码变动时自动重建 install.sh
 ├── lib/
 │   ├── core.sh          # 颜色 / 日志 / 系统探测 / 包管理抽象 / 交互函数
-│   ├── ui.sh            # 界面渲染：宽字符计算、边框、菜单、标题
+│   ├── ui.sh            # 界面渲染：标题、菜单、键值行
 │   ├── module.sh        # 模块开发辅助：module_begin/end、run_submenu
 │   └── registry.sh      # 模块注册表 + 主菜单循环
 ├── modules/

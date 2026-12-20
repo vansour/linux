@@ -759,11 +759,11 @@ swap_zram_enable() {
 
 menu_swap() {
     local items=(
-        "状态查看|zram / swap 用量 / swappiness"
-        "配置 zram|清空所有 swap 后按「内存 MB − 1」创建 zram0"
+        "状态查看"
+        "配置 zram"
     )
     local fns=(swap_status swap_zram_enable)
     run_submenu "Swap 管理" items fns
 }
 
-register_module "swap" "Swap 管理" "menu_swap" "zram / swappiness"
+register_module "swap" "交换空间" "menu_swap" "zram"

@@ -6,11 +6,6 @@
 
 APP_NAME="${APP_NAME:-Linux 一键配置脚本}"
 
-# 边框字符
-BOX_TL='╔' BOX_TR='╗' BOX_BL='╚' BOX_BR='╝'
-BOX_H='═'  BOX_V='║'  BOX_ML='╠' BOX_MR='╣'
-BOX_L='─'
-
 UI_CHOICE=-1          # ui_menu 的返回值：选项下标(0起)，-1 表示返回/退出
 
 # ------------------------------------------------------------
@@ -56,27 +51,6 @@ _pad_right() {
     return 0
 }
 
-# 居中（左右各补空格）
-_pad_center() {
-    local str="$1" target="$2" w left right
-    w=$(_str_width "$str")
-    if (( w >= target )); then printf '%s' "$str"; return 0; fi
-    left=$(( (target - w) / 2 ))
-    right=$(( target - w - left ))
-    printf '%*s%s%*s' "$left" '' "$str" "$right" ''
-}
-
-# ------------------------------------------------------------
-# 终端信息
-# ------------------------------------------------------------
-term_width() {
-    local w="${COLUMNS:-0}"
-    (( w > 0 )) || w="$(tput cols 2>/dev/null || echo 80)"
-    (( w >= 46 )) || w=46
-    (( w <= 100 )) || w=100
-    printf '%s' "$w"
-}
-
 ui_clear() {
     if [[ -t 1 ]]; then
         printf '\033[2J\033[H'
@@ -95,47 +69,26 @@ ui_screen() {
 # 顶部横幅
 # ------------------------------------------------------------
 ui_banner() {
-    local w inner title line1 line2
-    w=$(term_width)
-    inner=$(( w - 2 ))                      # 两个 ║ 各占 1 列，其余为内容宽度
+    local line1 line2
 
-    title="$APP_NAME"
     line1="${DISTRO_NAME}${DISTRO_VERSION:+ $DISTRO_VERSION}  |  $ARCH  |  ${DISTRO_FAMILY}"
     if is_root; then
-        line2="权限: root ✓"
+        line2="权限: root"
     else
-        line2="权限: 普通用户 (${USER:-?}) — 部分功能不可用"
+        line2="权限: 普通用户 (${USER:-?})，部分功能不可用"
     fi
 
     printf '\n'
-    printf '%s%s%s\n' "$C_BCYAN" "${BOX_TL}$(_repeat "$BOX_H" $(( w - 2 )))${BOX_TR}" "$C_RESET"
-    printf '%s%s%s%s%s%s%s\n' "$C_BCYAN" "$BOX_V" "$C_RESET" \
-        "$(_pad_center "$C_BOLD$title$C_RESET" "$inner")" "$C_BCYAN" "$BOX_V" "$C_RESET"
-    printf '%s%s%s\n' "$C_BCYAN" "${BOX_ML}$(_repeat "$BOX_H" $(( w - 2 )))${BOX_MR}" "$C_RESET"
-    printf '%s%s%s%s%s%s%s\n' "$C_BCYAN" "$BOX_V" "$C_RESET" \
-        "$(_pad_right " $line1" "$inner")" "$C_BCYAN" "$BOX_V" "$C_RESET"
-    printf '%s%s%s%s%s%s%s\n' "$C_BCYAN" "$BOX_V" "$C_RESET" \
-        "$(_pad_right " $line2" "$inner")" "$C_BCYAN" "$BOX_V" "$C_RESET"
-    printf '%s%s%s\n\n' "$C_BCYAN" "${BOX_BL}$(_repeat "$BOX_H" $(( w - 2 )))${BOX_BR}" "$C_RESET"
-}
-
-_repeat() {
-    local ch="$1" n="$2" out=''
-    (( n > 0 )) || { printf ''; return 0; }
-    printf -v out '%*s' "$n" ''
-    printf '%s' "${out// /$ch}"
+    printf ' %s%s%s\n' "$C_BOLD$C_BCYAN" "$APP_NAME" "$C_RESET"
+    printf ' %s%s\n' "$C_DIM" "$line1"
+    printf ' %s%s%s\n\n' "$C_DIM" "$line2" "$C_RESET"
 }
 
 # ------------------------------------------------------------
 # 页面 / 分节标题
 # ------------------------------------------------------------
 ui_title() {
-    local text="$1" w line
-    w=$(term_width)
-    line="$(_repeat "$BOX_L" "$(( w - 2 ))")"
-    printf '%s%s%s\n' "$C_DIM" "$line" "$C_RESET"
-    printf ' %s%s%s\n' "$C_BOLD$C_BBLUE" "$text" "$C_RESET"
-    printf '%s%s%s\n\n' "$C_DIM" "$line" "$C_RESET"
+    printf ' %s%s%s\n\n' "$C_BOLD$C_BBLUE" "$1" "$C_RESET"
 }
 
 ui_section() {
@@ -154,18 +107,14 @@ ui_kv() {
 # ------------------------------------------------------------
 # 菜单
 #   ui_menu <标题> <选项数组名> [返回项文案]
-#   选项文案格式支持 "标题|说明"，说明以暗色显示
+#   选项里带 "标题|说明" 时只显示标题部分，说明不渲染
 #   结果写入全局 UI_CHOICE (0 起下标)，选了返回项则为 -1
-#
-# 一律单列，一项一行。双列要在固定列宽里塞下中英混排的「标题 + 说明」，
-# 说明稍长就会撑破列宽把右边一列顶歪（80 列终端下必然发生），
-# 宽度算错时还会整体错位 —— 单列没有这个约束。
 # ------------------------------------------------------------
 ui_menu() {
     local title="$1" arr_name="$2" back_label="${3:-← 返回}"
     local -n _items="$arr_name"
     local count=${#_items[@]}
-    local i label desc cell
+    local i label
 
     UI_CHOICE=-1
     [[ "$count" -gt 0 ]] || { log_warn "菜单无可用选项"; return 1; }
@@ -174,13 +123,7 @@ ui_menu() {
 
     for (( i=0; i<count; i++ )); do
         label="${_items[i]%%|*}"
-        desc="${_items[i]#*|}"
-        [[ "$desc" == "${_items[i]}" ]] && desc=""
-        cell="$(printf '%s%2d)%s %s' "$C_BCYAN" $(( i + 1 )) "$C_RESET" "$label")"
-        if [[ -n "$desc" ]]; then
-            cell="$cell ${C_DIM}${desc}${C_RESET}"
-        fi
-        printf ' %s\n' "$cell"
+        printf ' %s%2d)%s %s\n' "$C_BCYAN" $(( i + 1 )) "$C_RESET" "$label"
     done
 
     printf ' %s%2d)%s %s%s%s\n\n' "$C_DIM" 0 "$C_RESET" "$C_DIM" "$back_label" "$C_RESET"

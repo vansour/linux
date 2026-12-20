@@ -266,7 +266,7 @@ _net_verify() {
 # ============================================================
 net_optimize() {
     local items=(
-        "全新部署|清空网络配置后重建：BBR + fq + 调优 + 并发"
+        "全新部署"
     )
     local fns=(net_deploy)
     run_submenu "网络优化" items fns
@@ -439,7 +439,7 @@ net_deploy() {
 
 menu_network() {
     local items=(
-        "网络优化|BBR + fq / 调优 / 并发 全新部署"
+        "网络优化"
     )
     local fns=(net_optimize)
     run_submenu "网络设置" items fns

@@ -883,11 +883,11 @@ resolved_enable() {
 
 menu_resolved() {
     local items=(
-        "状态查看|服务 / resolv.conf 模式 / 上游 DNS / 冲突解析器"
-        "启用 systemd-resolved|接管 DNS 解析，固定 Cloudflare + Google"
+        "状态查看"
+        "启用 systemd-resolved"
     )
     local fns=(resolved_status resolved_enable)
     run_submenu "systemd-resolved" items fns
 }
 
-register_module "resolved" "systemd-resolved" "menu_resolved" "DNS 解析（固定 CF + Google）"
+register_module "resolved" "DNS 解析" "menu_resolved" "启用 systemd-resolved"

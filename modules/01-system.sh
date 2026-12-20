@@ -332,10 +332,10 @@ sys_network_iface() {
 # ---- 模块入口 ----
 menu_system() {
     local items=(
-        "系统概览|主机名 / 发行版 / 内核 / 运行时长"
-        "CPU 内存|型号 / 核心数 / 占用 / Swap"
-        "磁盘空间|分区容量与 inode 使用率"
-        "网络接口|网卡 / IP / 网关 / DNS"
+        "系统概览"
+        "CPU 内存"
+        "磁盘空间"
+        "网络接口"
     )
     local fns=(sys_overview sys_resource sys_disk sys_network_iface)
     run_submenu "系统信息" items fns

@@ -1751,11 +1751,11 @@ time_ntp_sync() {
 # ============================================================
 menu_time() {
     local items=(
-        "状态查看|时间 / 时区 / 校时服务状态，不做任何修改"
-        "设置时区|常用列表或手动输入，改前预览确认"
-        "启用自动校时|固定 Cloudflare + Google，卸载冲突校时服务"
-        "关闭自动校时|停用 NTP，不卸载软件包"
-        "立即校时|重启校时服务并等待同步"
+        "状态查看"
+        "设置时区"
+        "启用自动校时"
+        "关闭自动校时"
+        "立即校时"
     )
     local fns=(time_status time_set_tz time_ntp_on time_ntp_off time_ntp_sync)
     run_submenu "时间与时区" items fns

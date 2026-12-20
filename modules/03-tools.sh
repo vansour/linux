@@ -422,10 +422,10 @@ tools_speedtest() {
 
 menu_tools() {
     local items=(
-        "Docker|官方一键脚本，含 compose 插件"
-        "GitHub CLI|官方源安装 gh"
-        "nginx 主线版|nginx.org 官方源"
-        "Speedtest|Ookla 官方源"
+        "Docker"
+        "GitHub CLI"
+        "nginx 主线版"
+        "Speedtest"
     )
     local fns=(tools_docker tools_gh tools_nginx tools_speedtest)
     run_submenu "常用工具" items fns
