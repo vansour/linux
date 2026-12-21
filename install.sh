@@ -61,12 +61,25 @@ for cmd in curl tar sha256sum install; do
 done
 
 # ---- 解析版本 ----
+# 用 releases/latest 的重定向地址取标签，不查 API：GitHub 对未认证的
+# api.github.com 请求按 IP 限制 60 次/小时，共享出口的机器很容易撞上 403。
+# -I 只取响应头，最终地址形如 .../releases/tag/v0.0.1。
 TAG="${1:-}"
 if [ -z "$TAG" ]; then
     info "正在查询最新版本 ..."
-    TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-    [ -n "$TAG" ] || die "无法获取最新版本，请检查网络或手动指定版本号。"
+    final_url="$(curl -fsSIL --connect-timeout 15 --max-time 60 -o /dev/null \
+        -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null)" \
+        || die "无法访问 GitHub，请检查网络。"
+    case "$final_url" in
+        */releases/tag/*)
+            TAG="${final_url##*/releases/tag/}"
+            TAG="${TAG%%[?#]*}"
+            ;;
+        *)
+            die "仓库尚未发布任何版本，或 GitHub 返回了异常页面。
+可手动指定版本: sudo sh install.sh v0.0.1"
+            ;;
+    esac
 fi
 
 case "$TAG" in
