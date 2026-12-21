@@ -444,8 +444,11 @@ fn restore(dir: &Path) -> Result<()> {
     }
     log::info("正在回滚到变更前的状态...");
 
-    for dev in zram_devices() {
-        let _ = RealExec.run(&cmd(["swapoff", &dev]));
+    // 先抓设备清单：swapoff 之后 /proc/swaps 里就查不到了，
+    // 循环里现查会一个都关不掉。
+    let zrams = zram_devices();
+    for dev in &zrams {
+        let _ = RealExec.run(&cmd(["swapoff", dev]));
     }
 
     restore_conf(dir)?;
@@ -481,9 +484,6 @@ fn restore(dir: &Path) -> Result<()> {
         }
     }
 
-    for entry in active_swaps() {
-        let _ = entry;
-    }
     for path in active_text.lines() {
         if process_is_active_swap(path) {
             continue;
@@ -783,7 +783,7 @@ fn enable(d: &Distro) {
         let _ = crate::sys::pkg::install(&RealExec, d, &["systemd-zram-generator"]);
         if !zram_generator_present() {
             log::err("安装后仍找不到 zram-generator，正在回滚...");
-            let _ = wd.cleanup();
+            wd.disarm();
             let _ = restore(&dir);
             return;
         }
@@ -793,7 +793,7 @@ fn enable(d: &Distro) {
     ui::section(&mut out, "清空所有 swap");
     if !clear_all() {
         log::err("清理 swap 未能全部完成，正在回滚...");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = restore(&dir);
         return;
     }
@@ -806,7 +806,7 @@ fn enable(d: &Distro) {
             "写入 {} 失败，正在回滚... ({e})",
             zram_conf().display()
         ));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = restore(&dir);
         return;
     }
@@ -817,7 +817,7 @@ fn enable(d: &Distro) {
             "写入 {} 失败，正在回滚... ({e})",
             sysctl_conf().display()
         ));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = restore(&dir);
         return;
     }
@@ -863,7 +863,7 @@ fn enable(d: &Distro) {
         log::err(&format!("验证未通过（{why}），正在回滚..."));
         log::info("排查: systemctl status systemd-zram-setup@zram0.service");
         log::info("      zramctl");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = restore(&dir);
         return;
     }
@@ -886,7 +886,7 @@ fn enable(d: &Distro) {
         log::ok("已确认，看门狗已撤销。");
     } else {
         log::info("正在立即回滚（不等看门狗）...");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = restore(&dir);
         return;
     }

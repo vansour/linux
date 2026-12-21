@@ -105,6 +105,7 @@ pub fn rollback(module_id: &str, state_dir: &Path) -> bool {
         "time-ntp" => time::ntp::rollback_from(state_dir).is_ok(),
         "swap" => swap::rollback_from(state_dir).is_ok(),
         "network" => network::rollback_from(state_dir).is_ok(),
+        "mirror" => mirror::rollback_from(state_dir).is_ok(),
         _ => {
             crate::log::err(&format!("未知模块回滚请求: {module_id}"));
             false

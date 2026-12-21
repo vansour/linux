@@ -9,4 +9,3 @@ pub mod ui;
 pub mod watchdog;
 
 pub const APP_NAME: &str = "Linux 一键配置脚本";
-pub const SELF_NAME: &str = "linux-toolkit";

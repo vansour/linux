@@ -317,6 +317,7 @@ fn conflict_pkgs(d: &Distro) -> Vec<String> {
 fn snapshot(dir: &Path, d: &Distro) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
     crate::sys::fs::ensure_dir(dir, 0o700)?;
+    crate::sys::fs::ensure_dir(&dir.join("units"), 0o700)?;
     snapshot::snapshot_dir(&network_dir(), &dir.join("network"))?;
 
     let mut states = String::new();
@@ -768,6 +769,9 @@ fn enable(d: &Distro) {
         log::err(&format!("无法保存现场快照，为安全起见不做任何修改: {e}"));
         return;
     }
+    // 基线必须在 networkd 接管之前取，否则接管时丢掉的地址会被
+    // 当成「迁移前就长这样」，verify 永远通过。
+    let expect = export_expect();
     log::ok(&format!("现场已保存到 {}", dir.display()));
 
     let unit = watchdog_unit();
@@ -798,7 +802,7 @@ fn enable(d: &Distro) {
                 Ok(()) => log::ok(&format!("已删除 {}", f.display())),
                 Err(e) => {
                     log::err(&format!("删除 {} 失败，正在回滚... ({e})", f.display()));
-                    let _ = wd.cleanup();
+                    wd.disarm();
                     let _ = rollback(&dir);
                     return;
                 }
@@ -811,7 +815,7 @@ fn enable(d: &Distro) {
                 "写入 {} 失败，正在回滚... ({e})",
                 plan_file(&p.dev).display()
             ));
-            let _ = wd.cleanup();
+            wd.disarm();
             let _ = rollback(&dir);
             return;
         }
@@ -828,12 +832,11 @@ fn enable(d: &Distro) {
         .unwrap_or(false)
     {
         log::err("启动 systemd-networkd 失败，正在回滚...");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
 
-    let expect = export_expect();
     let mut why = String::new();
     let mut ok = false;
     for _ in 0..30 {
@@ -848,7 +851,7 @@ fn enable(d: &Distro) {
     }
     if !ok {
         log::err(&format!("验证未通过（{why}），正在回滚..."));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -897,7 +900,7 @@ fn enable(d: &Distro) {
         };
         if !ok_remove {
             log::err("卸载失败，正在回滚...");
-            let _ = wd.cleanup();
+            wd.disarm();
             let _ = rollback(&dir);
             return;
         }
@@ -923,7 +926,7 @@ fn enable(d: &Distro) {
     }
     if !post_ok {
         log::err(&format!("卸载冲突服务后验证失败（{post}），正在回滚..."));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -944,7 +947,7 @@ fn enable(d: &Distro) {
         log::ok("已确认，看门狗已撤销。");
     } else {
         log::info("正在立即回滚（不等看门狗）...");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }

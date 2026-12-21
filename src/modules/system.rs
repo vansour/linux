@@ -257,7 +257,7 @@ fn boot_time() -> Option<String> {
         .ok()?
         .as_secs()
         .saturating_sub(secs);
-    Some(fmt_time(boot, "%Y-%m-%d %H:%M:%S"))
+    Some(fmt_time(boot, "%Y-%m-%d %H:%M:%S", true))
 }
 
 pub fn now(fmt: &str) -> String {
@@ -265,39 +265,44 @@ pub fn now(fmt: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    fmt_time(secs, fmt)
+    fmt_time(secs, fmt, true)
 }
 
-fn fmt_time(secs: u64, fmt: &str) -> String {
+/// 与 now 相同，但按 UTC 解释，供「UTC 时间」这类标注使用。
+pub fn now_utc(fmt: &str) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    fmt_time(secs, fmt, false)
+}
+
+fn fmt_time(secs: u64, fmt: &str, local: bool) -> String {
     unsafe {
         let t = secs as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
+        let ok = if local {
+            libc::localtime_r(&t, &mut tm)
+        } else {
+            libc::gmtime_r(&t, &mut tm)
+        };
+        if ok.is_null() {
             return String::new();
         }
-        if fmt.contains("%Z") && fmt.contains("%z") {
-            let abbr = std::ffi::CStr::from_ptr(tm.tm_zone)
-                .to_string_lossy()
-                .to_string();
-            let off = tm.tm_gmtoff;
-            let sign = if off < 0 { '-' } else { '+' };
-            let off = off.abs();
-            return format!("{abbr} {sign}{:02}{:02}", off / 3600, (off % 3600) / 60);
+        let Ok(cfmt) = std::ffi::CString::new(fmt) else {
+            return String::new();
+        };
+        let mut buf = [0u8; 256];
+        let n = libc::strftime(
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            cfmt.as_ptr(),
+            &tm,
+        );
+        if n == 0 {
+            return String::new();
         }
-        if fmt == "%Z" {
-            return std::ffi::CStr::from_ptr(tm.tm_zone)
-                .to_string_lossy()
-                .to_string();
-        }
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec
-        )
+        String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 }
 
@@ -593,5 +598,33 @@ mod tests {
         .unwrap();
         assert_eq!(dns_servers(&f), vec!["1.1.1.1", "8.8.8.8"]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests_time {
+    use super::*;
+
+    #[test]
+    fn utc_and_local_formats_are_honoured() {
+        let local = now("%Y-%m-%d %H:%M:%S");
+        let utc = now_utc("%Y-%m-%d %H:%M:%S");
+        assert_eq!(local.len(), 19, "本地时间格式不对: {local}");
+        assert_eq!(utc.len(), 19, "UTC 时间格式不对: {utc}");
+    }
+
+    #[test]
+    fn percent_z_renders_timezone_name() {
+        let with_z = now_utc("%H:%M %Z");
+        assert!(with_z.len() > 3, "%%Z 没有渲染: {with_z}");
+        assert!(with_z.contains("UTC") || with_z.contains("GMT"));
+    }
+
+    #[test]
+    fn unknown_directive_not_silently_swallowed() {
+        // 旧实现只认识几种写死的格式，其它一律退回固定格式；
+        // 现在交给 strftime，%s 应能拿到时间戳。
+        let s = now_utc("%s");
+        assert!(s.parse::<u64>().is_ok(), "%s 未生效: {s}");
     }
 }

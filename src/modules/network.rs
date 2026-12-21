@@ -274,30 +274,53 @@ fn verify(buf: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// 当前是否处于「中断即回滚」的部署窗口。信号线程常驻，靠这个标志
+/// 判断该回滚还是该按默认行为退出 —— 每次部署都新起线程会让处理器
+/// 越积越多，而且部署之后的 Ctrl-C 会被吞掉或误触已删除快照的回滚。
+static ARMED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_THREAD: std::sync::Once = std::sync::Once::new();
+static SNAP_TARGET: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
 
 fn arm_interrupt(snap_dir: PathBuf, unit: String) {
-    // 信号处理器里只置标志，实际回滚在检查点执行 ——
-    // 在信号处理上下文中做文件操作不安全。
-    std::thread::spawn(move || {
-        let mut signals = match signal_hook::iterator::Signals::new([
-            signal_hook::consts::SIGINT,
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGHUP,
-        ]) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        if signals.forever().next().is_some() {
-            INTERRUPTED.store(true, Ordering::SeqCst);
-            println!();
-            log::warn("收到中断信号，正在还原网络配置...");
-            stop_watchdog(&unit);
-            let _ = rollback(&snap_dir);
-            log::info("已恢复到变更前的配置。");
-            std::process::exit(130);
-        }
+    if let Ok(mut t) = SNAP_TARGET.lock() {
+        *t = Some((snap_dir, unit));
+    }
+    ARMED.store(true, Ordering::SeqCst);
+    SIGNAL_THREAD.call_once(|| {
+        std::thread::spawn(move || {
+            let Ok(mut signals) = signal_hook::iterator::Signals::new([
+                signal_hook::consts::SIGINT,
+                signal_hook::consts::SIGTERM,
+                signal_hook::consts::SIGHUP,
+            ]) else {
+                return;
+            };
+            for sig in signals.forever() {
+                if !ARMED.load(Ordering::SeqCst) {
+                    // 不在部署窗口内：恢复该信号的默认行为，别把它吞掉
+                    let _ = signal_hook::low_level::emulate_default_handler(sig);
+                    continue;
+                }
+                let target = SNAP_TARGET.lock().ok().and_then(|t| t.clone());
+                let Some((dir, unit)) = target else {
+                    continue;
+                };
+                println!();
+                log::warn("收到中断信号，正在还原网络配置...");
+                stop_watchdog(&unit);
+                let _ = rollback(&dir);
+                log::info("已恢复到变更前的配置。");
+                std::process::exit(130);
+            }
+        });
     });
+}
+
+fn disarm_interrupt() {
+    ARMED.store(false, Ordering::SeqCst);
+    if let Ok(mut t) = SNAP_TARGET.lock() {
+        *t = None;
+    }
 }
 
 fn stop_watchdog(unit: &str) {
@@ -483,6 +506,7 @@ fn net_deploy() {
         stop_watchdog(WATCHDOG_UNIT);
         let _ = snap.restore();
         let _ = std::fs::remove_dir_all(&dir);
+        disarm_interrupt();
         return;
     }
     log::ok(&format!("已写入 {}", nc.display()));
@@ -526,6 +550,7 @@ fn net_deploy() {
             log::warn("回滚后请手动检查: sysctl -n net.ipv4.tcp_congestion_control");
         }
     }
+    disarm_interrupt();
 }
 
 #[cfg(test)]

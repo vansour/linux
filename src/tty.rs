@@ -1,4 +1,6 @@
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::sync::Mutex;
 
 /// 终端能力与读取。替代 bash 版的 ui_read / is_tty / can_open_tty。
 ///
@@ -14,8 +16,6 @@ pub fn can_open_tty() -> bool {
 
 /// 读一行，去掉结尾换行。返回 None 表示 EOF 或读失败。
 pub fn read_line() -> Option<String> {
-    use std::io::BufRead;
-
     if stdin_is_tty() {
         let stdin = std::io::stdin();
         let mut line = String::new();
@@ -25,12 +25,16 @@ pub fn read_line() -> Option<String> {
             Err(_) => None,
         }
     } else if can_open_tty() {
-        let Ok(tty) = std::fs::File::open("/dev/tty") else {
-            return None;
-        };
-        let mut reader = std::io::BufReader::new(tty);
+        // 每次重新打开并丢弃 BufReader，会把上一次预读的后续行一起丢掉；
+        // 改成全局缓存，粘多行输入时余下的行还能继续读。
+        static TTY: Mutex<Option<BufReader<File>>> = Mutex::new(None);
+        let mut guard = TTY.lock().ok()?;
+        if guard.is_none() {
+            let tty = File::open("/dev/tty").ok()?;
+            *guard = Some(BufReader::new(tty));
+        }
         let mut line = String::new();
-        match reader.read_line(&mut line) {
+        match guard.as_mut()?.read_line(&mut line) {
             Ok(0) => None,
             Ok(_) => Some(trim_newline(line)),
             Err(_) => None,

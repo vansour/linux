@@ -22,10 +22,6 @@ pub const USAGE: &str = r#"Linux 一键配置脚本
 用法:
   sudo linux-toolkit [选项]
 
-一键运行（不需要下载多个文件）:
-  bash <(curl -sL https://raw.githubusercontent.com/vansour/linux/main/install.sh)
-  curl -sL https://raw.githubusercontent.com/vansour/linux/main/install.sh | sudo bash
-
 选项:
   -h, --help        显示本帮助
   -l, --list        列出所有已注册的功能模块后退出

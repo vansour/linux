@@ -10,6 +10,7 @@ use crate::modules::system::run_submenu;
 use crate::sys::distro::Distro;
 use crate::sys::exec::{Exec, RealExec};
 use crate::ui;
+use crate::watchdog::Watchdog;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,32 @@ const MIRROR_NAME: &str = "AWS CDN";
 const MIRROR_DEB: &str = "http://cdn-aws.deb.debian.org/debian";
 const MIRROR_SEC: &str = "http://cdn-aws.deb.debian.org/debian-security";
 const DEB_COMPONENTS: &str = "main contrib non-free non-free-firmware";
+const MIRROR_WATCHDOG_UNIT: &str = "vansour-mirror-rollback";
+const MIRROR_WATCHDOG_DELAY: u64 = 120;
+
+pub fn mirror_state_dir() -> PathBuf {
+    std::env::var("MIRROR_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/run/vansour-mirror"))
+}
+
+/// 回滚：从快照原样放回被删除的源文件与目标文件。
+pub fn rollback_from(dir: &Path) -> crate::error::Result<()> {
+    if !dir.is_dir() {
+        crate::bail!("快照不存在");
+    }
+    let manifest = std::fs::read_to_string(dir.join("items"))?;
+    let mut items = Vec::new();
+    for line in manifest.lines() {
+        let mut it = line.splitn(3, '\t');
+        if let (Some(_), Some(existed), Some(path)) = (it.next(), it.next(), it.next()) {
+            items.push((PathBuf::from(path), existed == "1"));
+        }
+    }
+    crate::snapshot::FileSnapshot::from_parts(dir.to_path_buf(), items).restore()?;
+    crate::log::ok("回滚完成。");
+    Ok(())
+}
 
 pub fn apt_conf_dir() -> PathBuf {
     std::env::var("APT_CONF_DIR")
@@ -40,7 +67,7 @@ pub fn sources_list() -> PathBuf {
 
 pub fn menu(id: &'static str, d: &Distro) -> i32 {
     let _ = id;
-    run_submenu(d, "系统镜像", &["|更换镜像源"], &[deb_mirror_switch])
+    run_submenu(d, "系统镜像", &["更换镜像源"], &[deb_mirror_switch])
 }
 
 /// Git 风格的提交式签名，便于测试里比对
@@ -72,24 +99,13 @@ pub fn is_debian_mirror_file(path: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    let re = regex_lite();
-    for line in text.lines() {
+    text.lines().any(|line| {
         let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if re.iter().any(|pattern| find_debian_uri(t, pattern)) {
-            return true;
-        }
-    }
-    false
+        !t.is_empty() && !t.starts_with('#') && find_debian_uri(t)
+    })
 }
 
-fn regex_lite() -> Vec<&'static str> {
-    vec!["://", "/debian"]
-}
-
-fn find_debian_uri(line: &str, _pattern: &str) -> bool {
+fn find_debian_uri(line: &str) -> bool {
     // 等价于 ://[^/[:space:]]+/debian(-security)?([/[:space:]]|$)
     let Some(pos) = line.find("://") else {
         return false;
@@ -186,6 +202,7 @@ pub fn validate_sources(exec: &dyn Exec, candidate: &str) -> Result<()> {
     if !candidate.starts_with('/') {
         crate::bail!("内部错误: 待验证的源文件必须用绝对路径");
     }
+    crate::sys::require_root()?;
     let tmp = std::env::temp_dir().join(format!("lt-mirror-{}", std::process::id()));
     let parts = tmp.join("parts");
     let lists = tmp.join("lists");
@@ -306,7 +323,7 @@ pub fn deb_mirror_switch(d: &Distro) {
 
     // ---- 执行 ----
     ui::section(&mut out, "执行变更");
-    let snap_dir = std::env::temp_dir().join(format!("lt-mirror-snap-{}", std::process::id()));
+    let snap_dir = mirror_state_dir();
     let mut snap = match crate::snapshot::FileSnapshot::new(&snap_dir) {
         Ok(s) => s,
         Err(e) => {
@@ -320,6 +337,27 @@ pub fn deb_mirror_switch(d: &Distro) {
     if let Err(e) = snap.capture(&paths) {
         let _ = std::fs::remove_file(&candidate);
         log::err(&format!("无法保存现场快照，未做任何修改: {e}"));
+        return;
+    }
+
+    // 看门狗：源写坏后 apt 全废，而用户往往在换源之后才去开新窗口
+    // 验证，所以必须有一个不依赖本进程的回滚兜底。
+    if !crate::watchdog::systemd_available() {
+        let _ = std::fs::remove_file(&candidate);
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        log::err("systemd 不可用，无法启动自动回滚看门狗，为避免 apt 失联不做任何修改。");
+        return;
+    }
+    let wd = Watchdog::new(
+        "mirror",
+        MIRROR_WATCHDOG_UNIT,
+        MIRROR_WATCHDOG_DELAY,
+        &snap_dir,
+    );
+    if let Err(e) = wd.arm() {
+        let _ = std::fs::remove_file(&candidate);
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        log::err(&format!("{e}，为避免 apt 失联不做任何修改。"));
         return;
     }
 
@@ -344,13 +382,14 @@ pub fn deb_mirror_switch(d: &Distro) {
 
     if rc != 0 {
         log::err("变更未完全成功，正在还原原源配置...");
+        wd.disarm();
         let _ = snap.restore();
-        let _ = std::fs::remove_dir_all(&snap_dir);
+        let _ = wd.cleanup();
         return;
     }
-    let _ = std::fs::remove_dir_all(&snap_dir);
 
-    if crate::sys::pkg::refresh(&exec, d) {
+    let refreshed = crate::sys::pkg::refresh(&exec, d);
+    if refreshed {
         log::ok(&format!("软件源已切换到「{MIRROR_NAME}」。"));
     } else {
         log::warn(&format!(
@@ -358,11 +397,27 @@ pub fn deb_mirror_switch(d: &Distro) {
             target.display()
         ));
     }
-}
 
-/// 便于并行下载测试用
-#[allow(dead_code)]
-fn _unused(_: Vec<String>) {}
+    ui::section(&mut out, "确认");
+    println!();
+    log::warn(&format!(
+        "若 {} 秒内没有回来确认，将自动还原为原有源配置。",
+        MIRROR_WATCHDOG_DELAY
+    ));
+    println!();
+    if refreshed && ui::confirm("apt 更新是否正常？", true) {
+        let _ = wd.confirm();
+        let _ = wd.cleanup();
+        log::ok("已确认，看门狗已撤销。");
+    } else {
+        log::info("正在立即回滚（不等看门狗）...");
+        wd.disarm();
+        if let Err(e) = rollback_from(&snap_dir) {
+            log::err(&format!("回滚失败: {e}"));
+        }
+        let _ = wd.cleanup();
+    }
+}
 
 #[cfg(test)]
 mod tests {

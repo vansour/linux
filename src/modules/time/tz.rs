@@ -795,7 +795,7 @@ fn change(out: &mut impl Write, d: &Distro, tz: &str) {
     let _ = writeln!(
         out,
         "  UTC 时间 {}",
-        crate::modules::system::now("%Y-%m-%d %H:%M:%S")
+        crate::modules::system::now_utc("%Y-%m-%d %H:%M:%S")
     );
     let _ = writeln!(
         out,

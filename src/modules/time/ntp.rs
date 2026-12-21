@@ -575,7 +575,7 @@ fn show_sync_result(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  UTC 时间 {}",
-        crate::modules::system::now("%Y-%m-%d %H:%M:%S")
+        crate::modules::system::now_utc("%Y-%m-%d %H:%M:%S")
     );
 }
 
@@ -758,7 +758,7 @@ pub fn enable(d: &Distro) {
         let _ = crate::sys::pkg::install(&RealExec, d, &["systemd-timesyncd"]);
         if !tsync_installed() {
             log::err("未找到 systemd-timesyncd 服务单元，无法继续，正在回滚...");
-            let _ = wd.cleanup();
+            wd.disarm();
             let _ = rollback(&dir);
             return;
         }
@@ -779,7 +779,7 @@ pub fn enable(d: &Distro) {
             "写入 {} 失败，正在回滚... ({e})",
             our_dropin().display()
         ));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -794,7 +794,7 @@ pub fn enable(d: &Distro) {
         .unwrap_or(false)
     {
         log::err("启动 systemd-timesyncd 失败，正在回滚...");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -816,7 +816,7 @@ pub fn enable(d: &Distro) {
             .unwrap_or(false)
         {
             log::err("启用校时失败，正在回滚...");
-            let _ = wd.cleanup();
+            wd.disarm();
             let _ = rollback(&dir);
             return;
         }
@@ -831,7 +831,7 @@ pub fn enable(d: &Distro) {
     }
     if let Err(why) = verify() {
         log::err(&format!("验证未通过（{why}），正在回滚..."));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -887,7 +887,7 @@ pub fn enable(d: &Distro) {
             };
             if !ok {
                 log::err("卸载失败，正在回滚...");
-                let _ = wd.cleanup();
+                wd.disarm();
                 let _ = rollback(&dir);
                 return;
             }
@@ -896,7 +896,7 @@ pub fn enable(d: &Distro) {
 
         if let Err(post) = verify() {
             log::err(&format!("卸载冲突服务后验证失败（{post}），正在回滚..."));
-            let _ = wd.cleanup();
+            wd.disarm();
             let _ = rollback(&dir);
             return;
         }
@@ -918,7 +918,7 @@ pub fn enable(d: &Distro) {
         log::ok("已确认，看门狗已撤销。");
     } else {
         log::info("正在立即回滚（不等看门狗）...");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -1059,7 +1059,7 @@ pub fn sync_now() -> i32 {
     let _ = writeln!(
         out,
         "  UTC 时间 {}",
-        crate::modules::system::now("%Y-%m-%d %H:%M:%S")
+        crate::modules::system::now_utc("%Y-%m-%d %H:%M:%S")
     );
     ui::kv(
         &mut out,
@@ -1127,7 +1127,7 @@ pub fn sync_now() -> i32 {
     let _ = writeln!(
         out,
         "  UTC 时间 {}",
-        crate::modules::system::now("%Y-%m-%d %H:%M:%S")
+        crate::modules::system::now_utc("%Y-%m-%d %H:%M:%S")
     );
     ui::kv(
         &mut out,

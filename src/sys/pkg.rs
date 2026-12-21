@@ -61,8 +61,9 @@ pub fn ensure(exec: &dyn Exec, d: &Distro, command: &str, pkgs: &[&str]) -> bool
 }
 
 /// 卸载预览里出现这些包就整体中止——与包管理无关，丢了会伤系统。
-/// 按包名精确比对（允许 :arch 后缀与 -版本 后缀），不做子串匹配，
-/// 以免误伤 systemd-resolved / systemd-timesyncd 这类应当允许的包。
+/// 比对规则是「精确命中，或以 `<包名>-` 为前缀」：systemd-resolved /
+/// systemd-timesyncd 这类 systemd 子包也会被拦下。这是有意的 fail-closed，
+/// 两个模块都依赖这些子包，卸载清单里出现它们的唯一合理结果是中止。
 pub const PURGE_FORBIDDEN: &[&str] = &[
     "systemd",
     "openssh-server",
@@ -89,19 +90,27 @@ pub fn purge_guard(removal: &str, forbidden: &[&str]) -> Option<String> {
 
 /// 解析 apt-get remove -s 输出里 "The following packages will be REMOVED:" 段。
 /// 每行按词拆开，遇到统计行或空行即结束。
+///
+/// 调用方应保证 apt 输出是英文（exec 统一设 LC_ALL=C）。这里仍然接受
+/// 中文标题作为兜底：漏判会让卸载安全闸 fail-open，宁可多识别一种形式。
 pub fn parse_apt_remove_simulate(out: &str) -> Vec<String> {
+    const HEADERS: &[&str] = &[
+        "The following packages will be REMOVED:",
+        "下列软件包将被【卸载】：",
+    ];
     let mut result = Vec::new();
     let mut in_section = false;
     for line in out.lines() {
         let t = line.trim();
         if !in_section {
-            if t == "The following packages will be REMOVED:" {
+            if HEADERS.contains(&t) {
                 in_section = true;
             }
             continue;
         }
         if t.is_empty()
-            || t.chars().next().is_some_and(|c| c.is_ascii_digit()) && t.contains("upgraded")
+            || (t.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && (t.contains("upgraded") || t.contains("升级") || t.contains("个软件包")))
         {
             break;
         }
@@ -191,5 +200,28 @@ mod tests {
     fn apt_parse_empty() {
         let out = "Reading package lists...\n0 upgraded, 0 newly installed, 0 to remove\n";
         assert!(parse_apt_remove_simulate(out).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests_localized {
+    use super::*;
+
+    #[test]
+    fn apt_parse_chinese_header() {
+        let out = "正在读取软件包列表...\n下列软件包将被【卸载】：\n  dnsmasq dnsmasq-base\n0 个软件包被升级\n";
+        assert_eq!(
+            parse_apt_remove_simulate(out),
+            vec!["dnsmasq", "dnsmasq-base"]
+        );
+    }
+
+    #[test]
+    fn localized_output_still_guarded() {
+        let out = "下列软件包将被【卸载】：\n  systemd\n0 个软件包被升级\n";
+        assert_eq!(
+            purge_guard(&parse_apt_remove_simulate(out).join(" "), PURGE_FORBIDDEN).as_deref(),
+            Some("systemd")
+        );
     }
 }

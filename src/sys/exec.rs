@@ -42,7 +42,15 @@ fn spawn(cmd: &[String]) -> ExecResult {
             stderr: "空命令".to_string(),
         };
     };
-    match std::process::Command::new(prog).args(args).output() {
+    // 外部命令一律用 C locale：apt / dnf 的输出被解析器按英文匹配
+    // （如 `The following packages will be REMOVED:`），本地化后英文
+    // 标记消失会让卸载安全闸 fail-open。
+    match std::process::Command::new(prog)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+    {
         Ok(o) => ExecResult {
             status: o.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&o.stdout).to_string(),

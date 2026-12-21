@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 pub struct FileSnapshot {
     root: PathBuf,
     items: Vec<(PathBuf, bool)>,
+    /// 下一个数据文件序号。必须跨 capture 调用递增，否则第二次
+    /// capture 会从 0 重新编号，把第一组快照数据覆盖掉。
+    next: usize,
 }
 
 impl FileSnapshot {
@@ -19,23 +22,27 @@ impl FileSnapshot {
         Ok(Self {
             root: root.to_path_buf(),
             items: Vec::new(),
+            next: 0,
         })
     }
 
     /// 从已落盘的清单重建（看门狗子进程用）。
     pub fn from_parts(root: PathBuf, items: Vec<(PathBuf, bool)>) -> Self {
-        Self { root, items }
+        let next = items.len();
+        Self { root, items, next }
     }
 
     /// 记录一组路径（无论当前是否存在都要记）。
     pub fn capture(&mut self, paths: &[&Path]) -> Result<()> {
-        for (i, p) in paths.iter().enumerate() {
+        for p in paths {
             let existed = p.exists() || p.symlink_metadata().is_ok();
+            let seq = self.next;
             if existed {
-                let dst = self.root.join("data").join(i.to_string());
+                let dst = self.root.join("data").join(seq.to_string());
                 copy_any(p, &dst)?;
             }
             self.items.push((p.to_path_buf(), existed));
+            self.next += 1;
         }
         self.write_manifest()?;
         Ok(())
@@ -129,4 +136,46 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiple_captures_do_not_overwrite_data() {
+        let base = std::env::temp_dir().join(format!("lt-snap-{}", std::process::id()));
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let a = src.join("a");
+        let b = src.join("b");
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"two").unwrap();
+
+        let root = base.join("snap");
+        let mut snap = FileSnapshot::new(&root).unwrap();
+        snap.capture(&[a.as_path()]).unwrap();
+        snap.capture(&[b.as_path()]).unwrap();
+
+        std::fs::write(&a, b"clobbered").unwrap();
+        std::fs::write(&b, b"clobbered").unwrap();
+        snap.restore().unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert_eq!(std::fs::read(&b).unwrap(), b"two");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn restore_deletes_paths_that_did_not_exist() {
+        let base = std::env::temp_dir().join(format!("lt-snap-d-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let f = base.join("new");
+        let mut snap = FileSnapshot::new(&base.join("snap")).unwrap();
+        snap.capture(&[f.as_path()]).unwrap();
+        std::fs::write(&f, b"x").unwrap();
+        snap.restore().unwrap();
+        assert!(!f.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
 }

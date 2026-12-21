@@ -6,7 +6,6 @@
 
 use crate::error::Result;
 use crate::log;
-use crate::sys::exec::cmd;
 use crate::sys::{fs, have_cmd};
 use std::path::{Path, PathBuf};
 
@@ -82,6 +81,12 @@ impl Watchdog {
         Ok(())
     }
 
+    /// 只停 timer、保留快照目录。失败路径要「先回滚、再清理」，
+    /// 直接把 cleanup 放在 rollback 之前会把回滚所需的快照一起删掉。
+    pub fn disarm(&self) {
+        self.stop_units();
+    }
+
     fn stop_units(&self) {
         let timer = format!("{}.timer", self.unit);
         let service = format!("{}.service", self.unit);
@@ -116,9 +121,4 @@ pub fn run_rollback(state_dir: &Path) -> i32 {
 /// 便捷包装：systemd 不可用时返回错误，由调用方中止操作。
 pub fn systemd_available() -> bool {
     Path::new("/run/systemd/system").is_dir() && have_cmd("systemctl") && have_cmd("systemd-run")
-}
-
-/// 供模块构造命令用（保留统一出口，便于测试替换）
-pub fn _cmd_unused() -> Vec<String> {
-    cmd(["true"])
 }

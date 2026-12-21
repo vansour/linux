@@ -52,7 +52,7 @@ fn status(d: &Distro) {
     let _ = writeln!(
         out,
         "  UTC 时间 {}",
-        crate::modules::system::now("%Y-%m-%d %H:%M:%S")
+        crate::modules::system::now_utc("%Y-%m-%d %H:%M:%S")
     );
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -132,13 +132,6 @@ fn status(d: &Distro) {
     }
 
     ntp::status(&mut out);
-
-    ui::section(&mut out, "当前时间");
-    let _ = writeln!(
-        out,
-        "  本地时间 {}",
-        crate::modules::system::now("%Y-%m-%d %H:%M:%S %Z")
-    );
 
     ui::section(&mut out, "时区数据库");
     let zoneinfo = tz::zoneinfo();

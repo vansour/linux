@@ -316,7 +316,65 @@ fn nss_ok_at(path: &Path) -> bool {
 }
 
 fn nss_ok() -> bool {
-    nss_ok_at(Path::new("/etc/nsswitch.conf"))
+    nss_ok_at(&nsswitch())
+}
+
+fn nsswitch() -> PathBuf {
+    env_path("NSSWITCH_CONF", "/etc/nsswitch.conf")
+}
+
+/// 在 hosts 行的 dns 之前插入 resolve。只改 hosts 行，其余逐字节保留。
+pub fn insert_nss_resolve(text: &str) -> String {
+    let mut out = String::new();
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let mut fields = body.split_whitespace();
+        if done || fields.next() != Some("hosts:") {
+            out.push_str(line);
+            continue;
+        }
+        let rest: Vec<&str> = fields.collect();
+        if !rest.contains(&"resolve") {
+            let mut new: Vec<&str> = Vec::new();
+            let mut inserted = false;
+            for f in &rest {
+                if !inserted && *f == "dns" {
+                    new.push("resolve");
+                    inserted = true;
+                }
+                new.push(f);
+            }
+            if !inserted {
+                new.push("resolve");
+            }
+            out.push_str(&format!("hosts: {}", new.join(" ")));
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+        done = true;
+    }
+    if !done {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("hosts: files resolve dns\n");
+    }
+    out
+}
+
+fn apply_nss() -> Result<()> {
+    let path = nsswitch();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    if nss_ok_at(&path) {
+        return Ok(());
+    }
+    fs::install_keep_mode(&path, insert_nss_resolve(&text).as_bytes())
 }
 
 fn conflict_units() -> Vec<String> {
@@ -413,7 +471,7 @@ fn snapshot(dir: &Path) -> Result<()> {
         if resolved_active() { "1\n" } else { "0\n" },
     )?;
 
-    let mut victims = vec![conf_file(), our_dropin()];
+    let mut victims = vec![conf_file(), our_dropin(), nsswitch()];
     if let Ok(entries) = std::fs::read_dir(dropin_dir()) {
         let mut extra: Vec<PathBuf> = entries
             .flatten()
@@ -439,13 +497,26 @@ fn snapshot(dir: &Path) -> Result<()> {
     }
     std::fs::write(dir.join("units"), units)?;
 
+    let d = crate::sys::distro::detect();
     let mut packages = String::new();
     for p in snapshot_pkgs() {
-        match RealExec
-            .capture(&cmd(["dpkg-query", "-W", "-f=${Version}", &p]))
-            .stdout
-        {
-            v if !v.trim().is_empty() => packages.push_str(&format!("{p}={}\n", v.trim())),
+        match d.family {
+            Family::Debian => {
+                let v = RealExec
+                    .capture(&cmd(["dpkg-query", "-W", "-f=${Version}", &p]))
+                    .stdout;
+                if !v.trim().is_empty() {
+                    packages.push_str(&format!("{p}={}\n", v.trim()));
+                }
+            }
+            Family::Rhel => {
+                let v = RealExec
+                    .capture(&cmd(["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", &p]))
+                    .stdout;
+                if !v.trim().is_empty() && !v.contains("not installed") {
+                    packages.push_str(&format!("{p}={}\n", v.trim()));
+                }
+            }
             _ => {}
         }
     }
@@ -869,9 +940,11 @@ fn enable(d: &Distro) {
         ))
     );
     if !nss_ok() {
-        println!();
-        log::warn("nsswitch.conf 的 hosts 行没有 resolve，普通程序不会走 resolved。");
-        log::info("启用后仍需把 nsswitch 的 hosts 行加上 resolve，否则查询会绕过它。");
+        let _ = writeln!(
+            out,
+            "\n  {} 将在 hosts 行的 dns 之前加入 resolve（原文件已快照）",
+            nsswitch().display()
+        );
     }
 
     println!();
@@ -911,9 +984,15 @@ fn enable(d: &Distro) {
     if !resolved_installed() {
         ui::section(&mut out, "安装 systemd-resolved");
         let _ = crate::sys::pkg::refresh(&RealExec, d);
-        if !crate::sys::pkg::install(&RealExec, d, &["systemd-resolved"]) || !resolved_installed() {
+        // libnss-resolve 是 Recommends，--no-install-recommends 不会带上；
+        // 缺了它 nsswitch 里永远不会出现 resolve，后面的验证必然失败。
+        let pkgs: &[&str] = match d.family {
+            Family::Debian => &["systemd-resolved", "libnss-resolve"],
+            _ => &["systemd-resolved"],
+        };
+        if !crate::sys::pkg::install(&RealExec, d, pkgs) || !resolved_installed() {
             log::err("安装 systemd-resolved 失败，正在回滚...");
-            let _ = wd.cleanup();
+            wd.disarm();
             let _ = rollback(&dir);
             return;
         }
@@ -935,11 +1014,24 @@ fn enable(d: &Distro) {
             "写入 {} 失败，正在回滚... ({e})",
             our_dropin().display()
         ));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
     log::ok(&format!("已写入上游 DNS: {}", upstream.join(" ")));
+
+    if !nss_ok() {
+        match apply_nss() {
+            Ok(()) => log::ok(&format!(
+                "已在 {} 的 hosts 行加入 resolve",
+                nsswitch().display()
+            )),
+            Err(e) => log::warn(&format!(
+                "更新 {} 失败（{e}）；解析验证会因此失败并触发回滚",
+                nsswitch().display()
+            )),
+        }
+    }
 
     // ---- 3. 启动 ----
     ui::section(&mut out, "启动服务");
@@ -951,7 +1043,7 @@ fn enable(d: &Distro) {
         .unwrap_or(false)
     {
         log::err("启动 systemd-resolved 失败，正在回滚...");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -971,7 +1063,7 @@ fn enable(d: &Distro) {
     }
     if !ready {
         log::err(&format!("没有生成 {}，正在回滚...", stub().display()));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -982,7 +1074,7 @@ fn enable(d: &Distro) {
             "写入 {} 失败，正在回滚... ({e})",
             resolv_conf().display()
         ));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -992,7 +1084,7 @@ fn enable(d: &Distro) {
     ui::section(&mut out, "验证解析");
     if let Err(why) = verify() {
         log::err(&format!("验证未通过（{why}），正在回滚..."));
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -1034,7 +1126,7 @@ fn enable(d: &Distro) {
             };
             if !ok {
                 log::err("卸载失败，正在回滚...");
-                let _ = wd.cleanup();
+                wd.disarm();
                 let _ = rollback(&dir);
                 return;
             }
@@ -1043,7 +1135,7 @@ fn enable(d: &Distro) {
 
         if let Err(post) = verify() {
             log::err(&format!("卸载冲突服务后验证失败（{post}），正在回滚..."));
-            let _ = wd.cleanup();
+            wd.disarm();
             let _ = rollback(&dir);
             return;
         }
@@ -1065,7 +1157,7 @@ fn enable(d: &Distro) {
         log::ok("已确认，看门狗已撤销。");
     } else {
         log::info("正在立即回滚（不等看门狗）...");
-        let _ = wd.cleanup();
+        wd.disarm();
         let _ = rollback(&dir);
         return;
     }
@@ -1166,5 +1258,43 @@ mod tests {
         std::fs::write(&f, "hosts: files dns\n").unwrap();
         assert!(!nss_ok_at(&f));
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests_nss {
+    use super::*;
+
+    #[test]
+    fn inserts_resolve_before_dns() {
+        let s = insert_nss_resolve("passwd: files\nhosts: files dns\n");
+        assert_eq!(s, "passwd: files\nhosts: files resolve dns\n");
+    }
+
+    #[test]
+    fn keeps_existing_resolve() {
+        let src = "hosts: files myhostname resolve [!UNAVAIL=return] dns\n";
+        assert_eq!(insert_nss_resolve(src), src);
+    }
+
+    #[test]
+    fn appends_when_no_dns() {
+        let s = insert_nss_resolve("hosts: files myhostname\n");
+        assert!(s.contains("hosts: files myhostname resolve"));
+    }
+
+    #[test]
+    fn adds_hosts_line_when_absent() {
+        let s = insert_nss_resolve("passwd: files\n");
+        assert!(s.ends_with("hosts: files resolve dns\n"));
+    }
+
+    #[test]
+    fn preserves_other_lines_verbatim() {
+        let src = "# c\npasswd: files\ngroup: files\nhosts: files dns\nnetworks: files\n";
+        let out = insert_nss_resolve(src);
+        assert!(out.contains("# c\npasswd: files\ngroup: files\n"));
+        assert!(out.ends_with("networks: files\n"));
+        assert!(out.contains("hosts: files resolve dns\n"));
     }
 }
