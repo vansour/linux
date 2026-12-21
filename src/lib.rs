@@ -6,6 +6,7 @@ pub mod snapshot;
 pub mod sys;
 pub mod tty;
 pub mod ui;
+pub mod update;
 pub mod watchdog;
 
 pub const APP_NAME: &str = "Linux 一键配置脚本";

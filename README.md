@@ -2,25 +2,45 @@
 
 Rust 编写的中文交互式 Linux 初始化 / 配置工具，编译为单个自包含二进制。
 
+**仅支持 Debian 13（trixie）。** 其它发行版或版本启动时会直接退出，不做任何修改。
+
 系统信息 / 系统镜像 / 网络管理 / 网络设置 / DNS 解析 / 时间时区 / 交换空间 / 常用工具八个模块。
 
 ## 特性
 
 - **单二进制**：静态链接 libc 之外无运行时依赖，不依赖 whiptail/dialog/python
 - **纯中文界面**：菜单与提示一律中文，一项一行，不显示英文说明后缀
-- **发行版自动识别**：debian / rhel / arch / alpine / suse 五大分支，包管理命令自动适配
+- **系统限制**：启动时校验 Debian 13，不匹配即退出；隐藏的 `__rollback` 子命令不受限制，保证看门狗在任何系统上都能回滚
 - **模块化**：新增功能 = 新增一个 `src/modules/*.rs`，在静态表里注册一行
 - **安全网**：破坏性操作先预览、再验证、后执行；快照 + 看门狗，超时未确认自动回滚
+
+## 安装
+
+从 GitHub Releases 下载并安装（仅支持 Debian 13）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vansour/linux/main/install.sh | sudo sh
+```
+
+安装脚本会下载最新版本、校验 sha256 后装到 `/usr/local/bin/linux`，
+不改动任何系统配置。也可以指定版本或安装目录：
+
+```bash
+sudo sh install.sh v0.0.1        # 指定版本
+sudo PREFIX=/opt/bin sh install.sh   # 指定安装目录
+```
 
 ## 构建与运行
 
 ```bash
 cargo build --release
-sudo ./target/release/linux-toolkit
+sudo ./target/release/linux
 ```
 
 需要终端运行。程序通过 `tty::read_line` 读键盘：stdin 不是终端时自动改读 `/dev/tty`，
 因此 `curl ... | sh` 这类场景下交互同样正常。
+
+版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 命令行选项
 
@@ -30,8 +50,14 @@ sudo ./target/release/linux-toolkit
 | `-l, --list` | 列出已注册模块后退出（不需要终端，可用于 CI 检查） |
 | `-d, --debug` | 输出调试日志 |
 | `--no-color` | 禁用彩色（也支持 `NO_COLOR=1` 环境变量） |
-| `--log FILE` | 指定日志文件，默认 `/var/log/linux-toolkit.log` |
+| `--log FILE` | 指定日志文件，默认 `/var/log/linux.log` |
 | `-V, --version` | 显示版本 |
+
+子命令：
+
+| 命令 | 说明 |
+| --- | --- |
+| `linux update` | 查询 GitHub Releases，有新版则下载、校验 sha256 并替换自身 |
 
 所有操作写入日志文件，方便出问题后回溯。日志超过 1 MiB 自动滚动为
 `<文件>.1`（只保留一份历史），可用 `LOG_MAX_BYTES` 环境变量调整。

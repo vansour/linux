@@ -36,12 +36,6 @@ fn state_dir() -> PathBuf {
 fn sysctl_conf() -> PathBuf {
     env_path("SWAP_SYSCTL_CONF", "/etc/sysctl.d/99-vansour-swap.conf")
 }
-fn sysctl_legacy() -> PathBuf {
-    env_path(
-        "SWAP_SYSCTL_LEGACY",
-        "/etc/sysctl.d/99-linux-toolkit-swap.conf",
-    )
-}
 fn fstab() -> PathBuf {
     env_path("SWAP_FSTAB", "/etc/fstab")
 }
@@ -176,16 +170,22 @@ pub fn strip_fstab_swaps(text: &str) -> String {
 // ------------------------------------------------------------
 // zram 配置渲染
 // ------------------------------------------------------------
+/// zram 压缩算法。固定 lz4：解压最快、工作内存最小，
+/// swap 换页是延迟敏感路径，速度比压缩率重要。
+pub const ZRAM_ALGORITHM: &str = "lz4";
+
 pub fn render_zram_conf(size_mb: u64) -> String {
     format!(
         "# 由 Linux 一键配置脚本生成，请勿手工编辑\n\
 # 生成方式: 「Swap 管理 → 配置 zram」\n\
 #\n\
 # 大小 = 内存 MB − 1（当前为 {size_mb} MB）。\n\
-# zram-size 里的 ram 是 MiB 单位的 MemTotal。\n\n\
+# zram-size 里的 ram 是 MiB 单位的 MemTotal。\n\
+# 压缩算法固定 {ZRAM_ALGORITHM}：解压最快，适合延迟敏感的换页。\n\n\
 [zram0]\n\
 zram-size = ram - 1\n\
-swap-priority = 100\n"
+swap-priority = 100\n\
+comp-algorithm = {ZRAM_ALGORITHM}\n"
     )
 }
 
@@ -373,7 +373,7 @@ pub struct SwapfileRecord {
 }
 
 fn snapshot_extra_files() -> Vec<PathBuf> {
-    let mut v = vec![zram_conf(), sysctl_conf(), sysctl_legacy()];
+    let mut v = vec![zram_conf(), sysctl_conf()];
     if let Ok(entries) = std::fs::read_dir(zram_conf_d()) {
         let mut extra: Vec<PathBuf> = entries
             .flatten()
@@ -722,15 +722,6 @@ fn enable(d: &Distro) {
             }
         }
     }
-    if sysctl_legacy().exists() {
-        found = true;
-        let _ = writeln!(
-            out,
-            "  {} {}（旧版本文件）",
-            ui::colored("31", "-"),
-            sysctl_legacy().display()
-        );
-    }
     if !found {
         let _ = writeln!(out, "  {}", ui::dim("(无)"));
     }
@@ -820,16 +811,6 @@ fn enable(d: &Distro) {
         wd.disarm();
         let _ = restore(&dir);
         return;
-    }
-    if sysctl_legacy().exists() {
-        if std::fs::remove_file(sysctl_legacy()).is_ok() {
-            log::ok(&format!("已移除旧配置文件 {}", sysctl_legacy().display()));
-        } else {
-            log::warn(&format!(
-                "移除 {} 失败，请手动删除",
-                sysctl_legacy().display()
-            ));
-        }
     }
     log::ok(&format!("已写入 {}", sysctl_conf().display()));
 
@@ -933,7 +914,13 @@ mod tests {
         assert!(s.contains("[zram0]"));
         assert!(s.contains("zram-size = ram - 1"));
         assert!(s.contains("swap-priority = 100"));
+        assert!(s.contains("comp-algorithm = lz4"));
         assert!(s.contains("当前为 1023 MB"));
+    }
+
+    #[test]
+    fn zram_algorithm_is_lz4() {
+        assert_eq!(ZRAM_ALGORITHM, "lz4");
     }
 
     #[test]

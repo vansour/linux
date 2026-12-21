@@ -6,6 +6,7 @@ pub struct Options {
     pub no_color: bool,
     pub log_file: PathBuf,
     pub rollback: Option<PathBuf>,
+    pub update: bool,
 }
 
 pub enum Parsed {
@@ -15,19 +16,22 @@ pub enum Parsed {
     Error(String),
 }
 
-pub const DEFAULT_LOG: &str = "/var/log/linux-toolkit.log";
+pub const DEFAULT_LOG: &str = "/var/log/linux.log";
 
 pub const USAGE: &str = r#"Linux 一键配置脚本
 
+仅支持 Debian 13 (trixie)，其它系统会直接退出且不做任何修改。
+
 用法:
-  sudo linux-toolkit [选项]
+  sudo linux [选项]
+  sudo linux update          检查并更新到最新版本
 
 选项:
   -h, --help        显示本帮助
   -l, --list        列出所有已注册的功能模块后退出
   -d, --debug       输出调试日志
       --no-color    禁用彩色输出
-      --log FILE    指定日志文件 (默认 /var/log/linux-toolkit.log)
+      --log FILE    指定日志文件 (默认 /var/log/linux.log)
       -V, --version 显示版本
 
 环境变量:
@@ -42,6 +46,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Parsed {
         no_color: false,
         log_file: PathBuf::from(DEFAULT_LOG),
         rollback: None,
+        update: false,
     };
     let mut it = args.into_iter();
     let mut first = true;
@@ -51,6 +56,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Parsed {
                 return Parsed::Error("__rollback 需要状态目录参数".to_string());
             };
             opts.rollback = Some(PathBuf::from(dir));
+            first = false;
+            continue;
+        }
+        if first && a == "update" {
+            opts.update = true;
             first = false;
             continue;
         }

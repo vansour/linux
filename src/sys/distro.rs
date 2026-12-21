@@ -56,7 +56,9 @@ pub fn detect() -> Distro {
     let mut version = String::new();
     let mut codename = String::new();
 
-    if let Some(vars) = parse_os_release("/etc/os-release") {
+    let os_release =
+        std::env::var("OS_RELEASE_FILE").unwrap_or_else(|_| "/etc/os-release".to_string());
+    if let Some(vars) = parse_os_release(&os_release) {
         id = vars
             .get("ID")
             .cloned()
@@ -172,6 +174,40 @@ pub fn exists(p: impl Into<PathBuf>) -> bool {
     p.into().exists()
 }
 
+/// 本工具唯一支持的系统：Debian 13（trixie）。
+pub const SUPPORTED_ID: &str = "debian";
+pub const SUPPORTED_VERSION: &str = "13";
+pub const SUPPORTED_CODENAME: &str = "trixie";
+
+/// 判定是否为受支持系统。版本号优先，缺失时（如每日构建的 forky）
+/// 退回代号；两者都要能对上才算，缺一不可 —— 上游 PPA 与衍生版
+/// 即使 VERSION_ID 同为 13 也可能有完全不同的仓库结构。
+pub fn is_supported(id: &str, version: &str, codename: &str) -> bool {
+    id == SUPPORTED_ID && ((version == SUPPORTED_VERSION) || codename == SUPPORTED_CODENAME)
+}
+
+impl Distro {
+    pub fn supported(&self) -> bool {
+        is_supported(&self.id, &self.version, &self.codename)
+    }
+
+    /// 用于拒绝信息展示的系统描述。
+    pub fn label(&self) -> String {
+        let mut s = self.name.trim().to_string();
+        for extra in [self.version.trim(), self.codename.trim()] {
+            if !extra.is_empty() && !s.contains(extra) {
+                s.push(' ');
+                s.push_str(extra);
+            }
+        }
+        if s.is_empty() {
+            "未知系统".to_string()
+        } else {
+            s
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +235,50 @@ mod tests {
     fn parse_escaped_quotes() {
         let m = parse_os_release_text("A=\"x\\\"y\"\n");
         assert_eq!(m.get("A").unwrap(), "x\"y");
+    }
+}
+
+#[cfg(test)]
+mod tests_support {
+    use super::*;
+
+    #[test]
+    fn accepts_debian_13() {
+        assert!(is_supported("debian", "13", "trixie"));
+    }
+
+    #[test]
+    fn accepts_when_only_codename_present() {
+        // 每日构建的 forky 没有 VERSION_ID，代号仍需能判定
+        assert!(is_supported("debian", "", "trixie"));
+    }
+
+    #[test]
+    fn rejects_other_versions() {
+        assert!(!is_supported("debian", "12", "bookworm"));
+        assert!(!is_supported("debian", "14", "forky"));
+    }
+
+    #[test]
+    fn rejects_derivatives() {
+        assert!(!is_supported("ubuntu", "24.04", "noble"));
+        assert!(!is_supported("kali", "", "trixie"));
+        assert!(!is_supported("unknown", "", ""));
+    }
+
+    #[test]
+    fn label_includes_available_fields() {
+        let d = Distro {
+            id: "debian".into(),
+            name: "Debian GNU/Linux".into(),
+            version: String::new(),
+            codename: "forky".into(),
+            family: Family::Debian,
+            arch: "x86_64".into(),
+            kernel: String::new(),
+            hostname: String::new(),
+        };
+        assert_eq!(d.label(), "Debian GNU/Linux forky");
+        assert!(!d.supported());
     }
 }

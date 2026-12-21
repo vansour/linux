@@ -1,10 +1,10 @@
-use linux_toolkit::cli::{self, Parsed};
-use linux_toolkit::log;
-use linux_toolkit::modules;
-use linux_toolkit::sys::distro;
-use linux_toolkit::tty;
-use linux_toolkit::ui;
-use linux_toolkit::{APP_NAME, watchdog};
+use linux::cli::{self, Parsed};
+use linux::log;
+use linux::modules;
+use linux::sys::distro;
+use linux::tty;
+use linux::ui;
+use linux::{APP_NAME, update, watchdog};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,7 +36,24 @@ fn main() {
         std::process::exit(watchdog::run_rollback(dir));
     }
 
+    // update 只需要网络，不依赖目标系统版本，也不应被支持范围拦下。
+    if opts.update {
+        std::process::exit(update::run());
+    }
+
     let d = distro::detect();
+
+    // 只支持 Debian 13。__rollback 在上面已经处理并退出，不会被挡 ——
+    // 看门狗子进程必须在任何系统上都能回滚，否则限制本身就成了风险。
+    if !d.supported() {
+        log::err(&format!(
+            "本工具仅支持 Debian 13（trixie），当前系统为「{}」。",
+            d.label()
+        ));
+        log::info("其它发行版与版本的系统布局、包管理行为不同，强行运行可能损坏系统。");
+        log::info("已退出，未做任何修改。");
+        std::process::exit(1);
+    }
 
     if opts.list {
         list_modules(&d);

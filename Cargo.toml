@@ -1,16 +1,16 @@
 [package]
-name = "linux-toolkit"
-version = "0.1.0"
+name = "linux"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Linux 一键配置脚本"
 
 [lib]
-name = "linux_toolkit"
+name = "linux"
 path = "src/lib.rs"
 
 [[bin]]
-name = "linux-toolkit"
+name = "linux"
 path = "src/main.rs"
 
 [dependencies]

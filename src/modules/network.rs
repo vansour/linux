@@ -52,10 +52,6 @@ fn list_conflicts() -> Vec<PathBuf> {
         file_name(&PathBuf::from(
             std::env::var("OTHER_SYSCTL_CONF").unwrap_or_else(|_| "99-vansour-swap.conf".into()),
         )),
-        file_name(&PathBuf::from(
-            std::env::var("OTHER_SYSCTL_CONF_LEGACY")
-                .unwrap_or_else(|_| "99-linux-toolkit-swap.conf".into()),
-        )),
     ];
     keep.dedup();
     let Ok(entries) = std::fs::read_dir(&dir) else {

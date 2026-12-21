@@ -1,0 +1,78 @@
+name: Release
+
+# 推送形如 v0.0.1 的标签时触发，自动构建并发布 Release。
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  # 二进制依赖构建机的 glibc（std::process 用到 GLIBC_2.39），
+  # 用 trixie 基础镜像保证与「仅支持 Debian 13」的定位一致。
+  BUILD_IMAGE: rust:1.100.0-trixie
+
+jobs:
+  build:
+    name: 构建
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      - name: 校验标签与版本号
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          crate_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$tag_ver" != "$crate_ver" ]; then
+            echo "标签 $GITHUB_REF_NAME 与 Cargo.toml 版本 $crate_ver 不一致" >&2
+            exit 1
+          fi
+
+      - name: 测试并构建
+        run: |
+          docker run --rm \
+            -v "$PWD:/src" -w /src \
+            "$BUILD_IMAGE" \
+            bash -euxo pipefail -c '
+              cargo test --locked
+              cargo build --release --locked
+            '
+
+      - name: 打包
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          name="linux-${ver}-x86_64-unknown-linux-gnu"
+          mkdir -p dist
+          install -m 0755 target/release/linux "dist/$name"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name" "$name.tar.gz" > "$name.sha256")
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: 发布
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载产物
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
+
+      - name: 创建 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
