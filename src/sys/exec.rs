@@ -98,10 +98,10 @@ impl RecordingExec {
         if let Ok(mut v) = self.calls.lock() {
             v.push(cmd.to_vec());
         }
-        if let Ok(mut r) = self.results.lock() {
-            if !r.is_empty() {
-                return r.remove(0);
-            }
+        if let Ok(mut r) = self.results.lock()
+            && !r.is_empty()
+        {
+            return r.remove(0);
         }
         ExecResult {
             status: 0,

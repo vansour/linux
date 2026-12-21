@@ -203,12 +203,11 @@ fn dhcp_mode(dev: &str) -> bool {
     let idx = std::fs::read_to_string(format!("/sys/class/net/{dev}/ifindex"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    if !idx.is_empty() {
-        if let Ok(t) = std::fs::read_to_string(format!("/run/systemd/netif/leases/{idx}")) {
-            if t.contains("ADDRESS=") {
-                return true;
-            }
-        }
+    if !idx.is_empty()
+        && let Ok(t) = std::fs::read_to_string(format!("/run/systemd/netif/leases/{idx}"))
+        && t.contains("ADDRESS=")
+    {
+        return true;
     }
 
     if let Ok(entries) = std::fs::read_dir("/etc/NetworkManager/system-connections") {
@@ -238,12 +237,11 @@ fn dhcp_mode(dev: &str) -> bool {
     if let Ok(entries) = std::fs::read_dir("/var/lib/dhcp") {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("dhclient") {
-                if let Ok(t) = std::fs::read_to_string(e.path()) {
-                    if t.contains(&format!("interface \"{dev}\"")) {
-                        return true;
-                    }
-                }
+            if name.starts_with("dhclient")
+                && let Ok(t) = std::fs::read_to_string(e.path())
+                && t.contains(&format!("interface \"{dev}\""))
+            {
+                return true;
             }
         }
     }
@@ -256,12 +254,12 @@ fn managed_file(dev: &str) -> Option<String> {
     }
     let r = RealExec.capture(&cmd(["networkctl", "status", dev, "--no-pager"]));
     for line in r.stdout.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim() == "Network File" {
-                let v = v.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim() == "Network File"
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
             }
         }
     }

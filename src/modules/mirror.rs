@@ -165,15 +165,15 @@ pub fn infer_codename(files: &[PathBuf]) -> Option<String> {
                     }
                 }
             }
-            if t.starts_with("Suites:") {
-                if let Some(v) = t.split_whitespace().nth(1) {
-                    let c = v
-                        .trim_end_matches("-security")
-                        .trim_end_matches("-updates")
-                        .trim_end_matches("-backports");
-                    if !c.is_empty() {
-                        return Some(c.to_string());
-                    }
+            if t.starts_with("Suites:")
+                && let Some(v) = t.split_whitespace().nth(1)
+            {
+                let c = v
+                    .trim_end_matches("-security")
+                    .trim_end_matches("-updates")
+                    .trim_end_matches("-backports");
+                if !c.is_empty() {
+                    return Some(c.to_string());
                 }
             }
         }

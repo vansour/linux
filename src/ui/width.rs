@@ -22,10 +22,10 @@ pub fn strip_ansi(s: &str) -> String {
                         break;
                     }
                 }
-                if let Some(&n) = chars.peek() {
-                    if ('\x40'..='\x7e').contains(&n) {
-                        chars.next();
-                    }
+                if let Some(&n) = chars.peek()
+                    && ('\x40'..='\x7e').contains(&n)
+                {
+                    chars.next();
                 }
             }
             continue;

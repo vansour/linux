@@ -66,51 +66,42 @@ git config user.email "vansour@users.noreply.github.com"
 
 ## 二、项目概况
 
-纯 Bash 交互式 Linux 配置工具，零外部依赖（只用 bash + coreutils）。
+Rust 编写的中文交互式 Linux 配置工具，编译为单个自包含二进制。
 
 ### 结构
 
 ```
-main.sh              入口：参数解析 → 载库 → 探测系统 → 载模块 → 主菜单
-build.sh             打包：把源码合成单个自包含 install.sh
-install.sh           【自动生成，勿手改】单文件分发版
-lib/core.sh          颜色 / 日志 / 系统探测 / 包管理抽象 / 交互函数
-lib/ui.sh            界面渲染：CJK 宽字符计算、边框、菜单
-lib/module.sh        模块开发辅助：module_begin/end、run_submenu
-lib/registry.sh      模块注册表 + 主菜单循环
-modules/*.sh         功能模块，按文件名排序载入
+src/main.rs          入口：参数解析 → 日志初始化 → 探测系统 → 主菜单循环
+src/cli.rs           命令行参数（含隐藏的 __rollback 子命令）
+src/log.rs           分级日志 / 1 MiB 滚动 / 彩色输出
+src/tty.rs           stdin 与 /dev/tty 双路读取、终端行数
+src/ui/              界面渲染：CJK 宽字符计算（width.rs）、菜单与确认
+src/sys/             系统抽象：distro / exec / pkg / fs
+src/snapshot.rs      文件级快照：记录每个路径原本是否存在
+src/watchdog.rs      超时自动回滚（复制自身二进制后用 systemd-run 挂起）
+src/modules/*.rs     功能模块，在 modules/mod.rs 的 MODULES 静态表中注册
 ```
-
-`main.sh` 用 `SINGLE_FILE` 变量区分形态：置 1 时跳过 `lib/`、`modules/` 的磁盘加载（内容已内联）。
 
 ### 常用命令
 
 ```bash
-git config core.hooksPath .githooks   # 新克隆必须执行一次，启用 pre-commit 钩子
-sudo bash main.sh              # 开发时跑源码版
-bash build.sh                  # 改完源码必须重新打包
-shellcheck main.sh lib/*.sh modules/*.sh build.sh
+cargo build --release          # 构建，产物 target/release/linux-toolkit
+cargo test                     # 单元测试
+cargo clippy --all-targets     # 静态检查
+cargo fmt --check              # 格式检查
+sudo ./target/release/linux-toolkit   # 运行（需要终端）
 ```
-
-跑 shellcheck **不要加 `-S warning`** —— 那会漏掉 info 级问题（如 SC2015
-的 `A && B || C`）。默认严格度才是完整的。
-```
-
-### pre-commit 钩子
-
-`.githooks/pre-commit` 会在源码变动时自动重建 `install.sh` 并纳入本次提交，
-打包失败则中止提交。`git commit --no-verify` 可跳过。
-
-构建产物**不写入生成时间**，保证完全可复现 —— 否则钩子每次重建都会产生无意义 diff。
-`build.sh` 采用原子写入：全部自检通过后才落到目标位置，失败时保留原有 `install.sh` 不损坏。
 
 ### 开发约定
 
-- **新增功能 = 新增 `modules/*.sh` 文件**，末尾调一次 `register_module` 即自动进主菜单，不改主程序
-- **交互一律用 `ui_read`，不要直接 `read`** —— 否则 `curl | bash` 场景下会去读脚本管道而非键盘
-- 需要 root 的操作，函数开头调 `require_root`
-- 模块在当前 shell 中被 source（非子进程），局部变量务必加 `local`
-- 中文字符串参与对齐时用 `_str_width` 算宽度，不要用 `${#str}`
+- **新增功能 = 新增 `src/modules/*.rs` 并加进 `modules/mod.rs` 的 `MODULES` 表**
+- **交互一律走 `tty::read_line`** —— 它在 stdin 不是终端时改读 `/dev/tty`，
+  覆盖 `curl | sh` 场景；不要直接读 stdin
+- 需要 root 的操作，函数开头调 `sys::require_root`
+- 外部命令统一经 `sys::exec::Exec` trait 调用，便于测试替换
+- 路径、探测命令等可注入项用环境变量覆盖（如 `SYSCTL_D`、`NETD_STATE_DIR`），
+  纯渲染/解析逻辑写成可单测的纯函数
+- 中文字符串参与对齐时用 `ui::width::str_width` 算宽度，不要用 `str.len()`
 
 ### 破坏性操作的实现要求
 
@@ -119,3 +110,4 @@ shellcheck main.sh lib/*.sh modules/*.sh build.sh
 1. 操作前**完整预览**将删除和将写入的内容，并要求确认
 2. 有验证手段时**先验证再动手**，验证失败则一个文件都不动
 3. 只删除明确识别的目标，不做无差别清空
+4. 动手前建立`FileSnapshot`快照并挂上`Watchdog`，超时未确认自动回滚

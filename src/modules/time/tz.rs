@@ -78,10 +78,10 @@ fn localtime_kind() -> &'static str {
 
 /// 时区名来源。
 pub fn tz_current() -> Option<String> {
-    if let Some(tz) = td_get("Timezone") {
-        if !tz.is_empty() {
-            return Some(tz);
-        }
+    if let Some(tz) = td_get("Timezone")
+        && !tz.is_empty()
+    {
+        return Some(tz);
     }
     if let Ok(target) = std::fs::read_link(localtime()) {
         let t = target.display().to_string();
@@ -170,13 +170,13 @@ pub fn tz_hint(tz: &str) {
             "{} 不是时区数据文件，换个名字试试",
             full.display()
         ));
-    } else if let Some(head) = tz.split('/').next() {
-        if zoneinfo().join(head).is_dir() {
-            log::info(&format!(
-                "提示: ls {}/{head} 可以看到该地区下有哪些城市",
-                zoneinfo().display()
-            ));
-        }
+    } else if let Some(head) = tz.split('/').next()
+        && zoneinfo().join(head).is_dir()
+    {
+        log::info(&format!(
+            "提示: ls {}/{head} 可以看到该地区下有哪些城市",
+            zoneinfo().display()
+        ));
     }
     if !zoneinfo().is_dir() {
         log::info(&format!(
@@ -234,10 +234,10 @@ pub fn tz_label(tz: &str) -> String {
 }
 
 fn rtc_is_local() -> bool {
-    if let Ok(text) = std::fs::read_to_string("/etc/adjtime") {
-        if text.lines().nth(2).map(|l| l.trim()) == Some("LOCAL") {
-            return true;
-        }
+    if let Ok(text) = std::fs::read_to_string("/etc/adjtime")
+        && text.lines().nth(2).map(|l| l.trim()) == Some("LOCAL")
+    {
+        return true;
     }
     have_systemd() && td_get("LocalRTC").is_some_and(|v| v == "yes")
 }
@@ -339,17 +339,16 @@ impl TzSnapshot {
     }
 
     pub fn rollback(&mut self, d: &Distro) {
-        if let Some(old) = &self.old_tz {
-            if have_systemd()
-                && tz_valid(old)
-                && RealExec
-                    .run(&cmd(["timedatectl", "set-timezone", old]))
-                    .success()
-            {
-                let _ = write_timezone_file(old, d);
-                self.cleanup();
-                return;
-            }
+        if let Some(old) = &self.old_tz
+            && have_systemd()
+            && tz_valid(old)
+            && RealExec
+                .run(&cmd(["timedatectl", "set-timezone", old]))
+                .success()
+        {
+            let _ = write_timezone_file(old, d);
+            self.cleanup();
+            return;
         }
         let Some(dir) = self.dir.clone() else {
             return;
@@ -376,13 +375,13 @@ impl TzSnapshot {
 }
 
 fn copy_any(src: &Path, dst: &Path) -> Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(src) {
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(src)?;
-            let _ = std::fs::remove_file(dst);
-            std::os::unix::fs::symlink(target, dst)?;
-            return Ok(());
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(src)
+        && meta.file_type().is_symlink()
+    {
+        let target = std::fs::read_link(src)?;
+        let _ = std::fs::remove_file(dst);
+        std::os::unix::fs::symlink(target, dst)?;
+        return Ok(());
     }
     std::fs::copy(src, dst)?;
     Ok(())
@@ -426,10 +425,10 @@ fn list_region_files(base: &Path, depth_limit: bool) -> Vec<String> {
                 if !depth_limit {
                     stack.push(p);
                 }
-            } else if is_tzfile(&p) {
-                if let Ok(rel) = p.strip_prefix(zoneinfo()) {
-                    out.push(rel.display().to_string());
-                }
+            } else if is_tzfile(&p)
+                && let Ok(rel) = p.strip_prefix(zoneinfo())
+            {
+                out.push(rel.display().to_string());
             }
         }
     }
@@ -531,10 +530,11 @@ fn menu_paged(out: &mut impl Write, title: &str, zones: &[String]) -> Option<usi
             }
             _ => {}
         }
-        if let Ok(n) = input.parse::<usize>() {
-            if n >= 1 && n <= total {
-                return Some(n - 1);
-            }
+        if let Ok(n) = input.parse::<usize>()
+            && n >= 1
+            && n <= total
+        {
+            return Some(n - 1);
         }
         err = "无效输入，请输入序号或用 n / p / q".to_string();
     }

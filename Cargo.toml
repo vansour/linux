@@ -2,7 +2,7 @@
 name = "linux-toolkit"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 description = "Linux 一键配置脚本"
 
 [lib]
@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 [profile.release]
 opt-level = "z"

@@ -257,15 +257,15 @@ fn clear_all() -> bool {
     }
 
     let fs_path = fstab();
-    if let Some(text) = fs::read_to_string(&fs_path) {
-        if !fstab_swap_lines(&text).is_empty() {
-            let new = strip_fstab_swaps(&text);
-            match fs::install_keep_mode(&fs_path, new.as_bytes()) {
-                Ok(()) => log::ok(&format!("已移除 {} 中的 swap 条目", fs_path.display())),
-                Err(e) => {
-                    log::err(&format!("清理 {} 失败（{e}）", fs_path.display()));
-                    ok = false;
-                }
+    if let Some(text) = fs::read_to_string(&fs_path)
+        && !fstab_swap_lines(&text).is_empty()
+    {
+        let new = strip_fstab_swaps(&text);
+        match fs::install_keep_mode(&fs_path, new.as_bytes()) {
+            Ok(()) => log::ok(&format!("已移除 {} 中的 swap 条目", fs_path.display())),
+            Err(e) => {
+                log::err(&format!("清理 {} 失败（{e}）", fs_path.display()));
+                ok = false;
             }
         }
     }
@@ -416,13 +416,14 @@ fn snapshot(dir: &Path) -> Result<()> {
         }
     }
     let sf = swap_file();
-    if sf.exists() && !records.iter().any(|r| Path::new(&r.path) == sf) {
-        if let Ok(meta) = std::fs::metadata(&sf) {
-            records.push(SwapfileRecord {
-                path: sf.display().to_string(),
-                size: meta.len(),
-            });
-        }
+    if sf.exists()
+        && !records.iter().any(|r| Path::new(&r.path) == sf)
+        && let Ok(meta) = std::fs::metadata(&sf)
+    {
+        records.push(SwapfileRecord {
+            path: sf.display().to_string(),
+            size: meta.len(),
+        });
     }
     let mut csv = String::new();
     for r in &records {

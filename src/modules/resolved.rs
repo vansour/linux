@@ -470,13 +470,13 @@ fn snapshot_pkgs() -> Vec<String> {
 }
 
 fn copy_any(src: &Path, dst: &Path) -> Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(src) {
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(src)?;
-            let _ = std::fs::remove_file(dst);
-            std::os::unix::fs::symlink(target, dst)?;
-            return Ok(());
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(src)
+        && meta.file_type().is_symlink()
+    {
+        let target = std::fs::read_link(src)?;
+        let _ = std::fs::remove_file(dst);
+        std::os::unix::fs::symlink(target, dst)?;
+        return Ok(());
     }
     std::fs::copy(src, dst)?;
     Ok(())

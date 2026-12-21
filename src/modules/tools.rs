@@ -162,11 +162,11 @@ fn apt_key_install(url: &str, dest: &Path, armor: bool) -> bool {
         log::err("密钥内容为空");
         return false;
     }
-    if let Some(parent) = dest.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            log::err(&format!("无法创建目录: {}", parent.display()));
-            return false;
-        }
+    if let Some(parent) = dest.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        log::err(&format!("无法创建目录: {}", parent.display()));
+        return false;
     }
 
     if armor {

@@ -115,20 +115,20 @@ fn status(d: &Distro) {
         ui::kv(&mut out, &tzf.display().to_string(), "不存在");
     }
 
-    if let Some(c) = &cur {
-        if !tz::tz_valid(c) {
-            let _ = writeln!(
-                out,
-                "  {}",
-                ui::colored(
-                    "33",
-                    &format!(
-                        "时区名 {c} 在 {} 下没有对应的时区文件，这个时区可能已失效",
-                        tz::zoneinfo().display()
-                    )
+    if let Some(c) = &cur
+        && !tz::tz_valid(c)
+    {
+        let _ = writeln!(
+            out,
+            "  {}",
+            ui::colored(
+                "33",
+                &format!(
+                    "时区名 {c} 在 {} 下没有对应的时区文件，这个时区可能已失效",
+                    tz::zoneinfo().display()
                 )
-            );
-        }
+            )
+        );
     }
 
     ntp::status(&mut out);

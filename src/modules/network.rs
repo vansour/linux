@@ -363,10 +363,10 @@ fn net_deploy() {
             log::info("输入中断，已取消。");
             return;
         };
-        if let Ok(n) = s.parse::<u64>() {
-            if (1..=100_000).contains(&n) {
-                break n;
-            }
+        if let Ok(n) = s.parse::<u64>()
+            && (1..=100_000).contains(&n)
+        {
+            break n;
         }
         log::warn("请输入 1-100000 之间的整数（Mbps）");
     };
@@ -375,10 +375,10 @@ fn net_deploy() {
             log::info("输入中断，已取消。");
             return;
         };
-        if let Ok(n) = s.parse::<u64>() {
-            if (1..=5000).contains(&n) {
-                break n;
-            }
+        if let Ok(n) = s.parse::<u64>()
+            && (1..=5000).contains(&n)
+        {
+            break n;
         }
         log::warn("请输入 1-5000 之间的整数（毫秒）");
     };

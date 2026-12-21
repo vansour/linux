@@ -45,10 +45,10 @@ pub fn clear_dir_keep(dir: &Path, keep: Option<&Path>) -> Result<()> {
     };
     for e in entries.flatten() {
         let p = e.path();
-        if let Some(k) = keep {
-            if p == k {
-                continue;
-            }
+        if let Some(k) = keep
+            && p == k
+        {
+            continue;
         }
         let _ = fs::remove_file(&p).or_else(|_| fs::remove_dir_all(&p));
     }

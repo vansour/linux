@@ -128,10 +128,10 @@ fn cpu_model() -> String {
         }
     }
     for line in text.lines() {
-        if line.starts_with("Hardware") || line.starts_with("cpu model") {
-            if let Some((_, v)) = line.split_once(':') {
-                return v.trim().to_string();
-            }
+        if (line.starts_with("Hardware") || line.starts_with("cpu model"))
+            && let Some((_, v)) = line.split_once(':')
+        {
+            return v.trim().to_string();
         }
     }
     "未知".into()

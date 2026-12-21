@@ -129,10 +129,11 @@ pub fn menu(out: &mut impl Write, title_text: &str, items: &[&str], back: &str) 
                 if s == "0" || s == "q" || s == "Q" {
                     return None;
                 }
-                if let Ok(n) = s.parse::<usize>() {
-                    if n >= 1 && n <= items.len() {
-                        return Some(n - 1);
-                    }
+                if let Ok(n) = s.parse::<usize>()
+                    && n >= 1
+                    && n <= items.len()
+                {
+                    return Some(n - 1);
                 }
                 let _ = writeln!(out, "{}", colored("31", "无效输入，请重新选择。"));
             }

@@ -58,12 +58,11 @@ fn trim_newline(mut s: String) -> String {
 
 /// 终端行数，用于分页。取不到按 24 算，最小 12。
 pub fn term_rows() -> usize {
-    if let Ok(s) = std::env::var("LINES") {
-        if let Ok(n) = s.trim().parse::<usize>() {
-            if n > 0 {
-                return n.max(12);
-            }
-        }
+    if let Ok(s) = std::env::var("LINES")
+        && let Ok(n) = s.trim().parse::<usize>()
+        && n > 0
+    {
+        return n.max(12);
     }
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) };
