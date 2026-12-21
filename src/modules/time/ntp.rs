@@ -40,6 +40,12 @@ fn our_dropin() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| dropin_dir().join("99-vansour-timesyncd.conf"))
 }
+
+/// 「本工具已接管」：主配置不存在，且我们自己的 drop-in 存在。
+/// 顺序无关，两个条件缺一都不能认定为本工具配置的结果。
+pub fn taken_over(main_conf_exists: bool, our_dropin_exists: bool) -> bool {
+    !main_conf_exists && our_dropin_exists
+}
 fn state_dir() -> PathBuf {
     env_path("TIME_TSYNC_STATE_DIR", "/run/vansour-timesyncd")
 }
@@ -594,8 +600,7 @@ pub fn enable(d: &Distro) {
     // 已经是目标状态就不折腾
     if tsync_active()
         && ntp_enabled()
-        && our_dropin().exists()
-        && !main_conf().exists()
+        && taken_over(main_conf().exists(), our_dropin().exists())
         && ours_servers() == SERVERS.join(" ")
     {
         log::info(&format!(
@@ -1185,5 +1190,24 @@ mod tests {
         assert!(CONFLICT_UNITS.contains(&"chrony"));
         assert!(CONFLICT_PKGS_DEB.contains(&"chrony"));
         assert!(CONFLICT_PKGS_RHEL.contains(&"chrony"));
+    }
+}
+
+#[cfg(test)]
+mod tests_takeover {
+    use super::*;
+
+    #[test]
+    fn takeover_requires_both_conditions() {
+        assert!(
+            taken_over(false, true),
+            "主配置不存在 + drop-in 存在 = 已接管"
+        );
+        assert!(!taken_over(true, true), "主配置还在，不能算接管");
+        assert!(
+            !taken_over(false, false),
+            "没有本工具的 drop-in，不能算接管"
+        );
+        assert!(!taken_over(true, false));
     }
 }

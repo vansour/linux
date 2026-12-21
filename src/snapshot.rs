@@ -96,16 +96,29 @@ fn copy_any(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// 目录树快照：整体复制目录内容（含符号链接）。
+/// 源目录原本是否存在会记在 dst 旁边的 `<dst>.existed` 里 ——
+/// 只看 dst 是否为空无法区分「原本是空目录」和「原本没有这个目录」，
+/// 回滚时前者要保留目录、后者要把整个目录删掉。
 pub fn snapshot_dir(src: &Path, dst: &Path) -> Result<()> {
     let _ = fs::remove_dir_all(dst);
     fs::create_dir_all(dst)?;
-    if src.is_dir() {
+    let existed = src.is_dir();
+    if existed {
         copy_tree(src, dst)?;
     }
+    fs::write(existed_marker(dst), if existed { b"1\n" } else { b"0\n" })?;
     Ok(())
 }
 
+/// 回滚目录树快照。源目录原本不存在时删除 dst，否则清空内容后原样放回。
 pub fn restore_dir(src: &Path, dst: &Path) -> Result<()> {
+    let existed = fs::read_to_string(existed_marker(src))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(true);
+    if !existed {
+        let _ = fs::remove_dir_all(dst);
+        return Ok(());
+    }
     if !src.is_dir() {
         return Ok(());
     }
@@ -113,6 +126,12 @@ pub fn restore_dir(src: &Path, dst: &Path) -> Result<()> {
     crate::sys::fs::clear_dir_tree(dst)?;
     copy_tree(src, dst)?;
     Ok(())
+}
+
+fn existed_marker(dst: &Path) -> PathBuf {
+    let mut name = dst.as_os_str().to_os_string();
+    name.push(".existed");
+    PathBuf::from(name)
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
@@ -176,6 +195,51 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         snap.restore().unwrap();
         assert!(!f.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests_dir {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("lt-dir-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn restores_empty_dir_when_it_existed() {
+        let base = tmp("empty");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let snap = base.join("snap");
+        snapshot_dir(&src, &snap).unwrap();
+
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("generated.conf"), b"x").unwrap();
+        restore_dir(&snap, &target).unwrap();
+        assert!(target.is_dir(), "原本存在的空目录应保留");
+        assert!(!target.join("generated.conf").exists(), "内容应被清空");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn deletes_dir_when_it_did_not_exist() {
+        let base = tmp("missing");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("absent");
+        let snap = base.join("snap");
+        snapshot_dir(&src, &snap).unwrap();
+
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("generated.conf"), b"x").unwrap();
+        restore_dir(&snap, &target).unwrap();
+        assert!(!target.exists(), "原本不存在的目录应被删除");
         std::fs::remove_dir_all(&base).ok();
     }
 }

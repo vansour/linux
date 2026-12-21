@@ -80,6 +80,12 @@ fn our_dropin() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| dropin_dir().join("99-vansour-resolved.conf"))
 }
+
+/// 「本工具已接管」：主配置不存在，且我们自己的 drop-in 存在。
+/// 只看主配置会把别处维护的上游误判成本工具的成果。
+pub fn taken_over(main_conf_exists: bool, our_dropin_exists: bool) -> bool {
+    !main_conf_exists && our_dropin_exists
+}
 fn stub() -> PathBuf {
     env_path("RESOLVED_STUB", "/run/systemd/resolve/stub-resolv.conf")
 }
@@ -790,7 +796,7 @@ fn enable(d: &Distro) {
     // 已经是目标状态就不折腾
     if resolved_active()
         && resolv_mode() == ResolvMode::Stub
-        && !conf_file().exists()
+        && taken_over(conf_file().exists(), our_dropin().exists())
         && probe_system()
     {
         log::info("systemd-resolved 已经在运行，resolv.conf 已指向 stub，解析正常。");
@@ -1296,5 +1302,24 @@ mod tests_nss {
         assert!(out.contains("# c\npasswd: files\ngroup: files\n"));
         assert!(out.ends_with("networks: files\n"));
         assert!(out.contains("hosts: files resolve dns\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests_takeover {
+    use super::*;
+
+    #[test]
+    fn takeover_requires_both_conditions() {
+        assert!(
+            taken_over(false, true),
+            "主配置不存在 + drop-in 存在 = 已接管"
+        );
+        assert!(!taken_over(true, true), "主配置还在，不能算接管");
+        assert!(
+            !taken_over(false, false),
+            "没有本工具的 drop-in，不能算接管"
+        );
+        assert!(!taken_over(true, false));
     }
 }

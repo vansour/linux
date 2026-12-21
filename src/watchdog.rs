@@ -29,7 +29,12 @@ impl Watchdog {
     pub fn arm(&self) -> Result<()> {
         fs::ensure_dir(&self.state_dir, 0o700)?;
         let me = std::env::current_exe()?;
-        let copied = self.state_dir.join("rollback-bin");
+        // /run 普遍是 tmpfs 且带 noexec，把副本放进去会导致
+        // systemd-run 到点时 exec 直接失败（status=203/EXEC），
+        // 看门狗形同虚设。可执行副本必须落在允许执行的目录。
+        let bin_dir = rollback_bin_dir();
+        fs::ensure_dir(&bin_dir, 0o700)?;
+        let copied = bin_dir.join(format!("{}-rollback-bin", file_tag(&self.module_id)));
         std::fs::copy(&me, &copied)?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o700))?;
@@ -77,6 +82,7 @@ impl Watchdog {
 
     pub fn cleanup(&self) -> Result<()> {
         self.stop_units();
+        let _ = std::fs::remove_file(rollback_bin_path(&self.module_id));
         let _ = std::fs::remove_dir_all(&self.state_dir);
         Ok(())
     }
@@ -102,18 +108,46 @@ impl Watchdog {
     }
 }
 
+/// 可执行副本的存放目录：必须在允许 exec 的文件系统上，
+/// 且不随重启丢失（回滚可能跨重启）。
+fn rollback_bin_dir() -> PathBuf {
+    std::env::var("WATCHDOG_BIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/var/lib/vansour-watchdog"))
+}
+
+fn file_tag(module_id: &str) -> String {
+    module_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn rollback_bin_path(module_id: &str) -> PathBuf {
+    rollback_bin_dir().join(format!("{}-rollback-bin", file_tag(module_id)))
+}
+
 /// 回滚子命令入口：读 meta 找模块，确认标记不存在则执行回滚。
 pub fn run_rollback(state_dir: &Path) -> i32 {
     let meta = std::fs::read_to_string(state_dir.join("meta")).unwrap_or_default();
     let module_id = meta.trim().to_string();
+    let bin = rollback_bin_path(&module_id);
 
     if state_dir.join("confirmed").exists() {
         println!("已确认，跳过回滚");
+        let _ = std::fs::remove_file(&bin);
         let _ = std::fs::remove_dir_all(state_dir);
         return 0;
     }
     println!("未在时限内确认，开始自动回滚");
     let ok = crate::modules::rollback(&module_id, state_dir);
+    let _ = std::fs::remove_file(&bin);
     let _ = std::fs::remove_dir_all(state_dir);
     if ok { 0 } else { 1 }
 }
